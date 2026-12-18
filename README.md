@@ -33,10 +33,10 @@ Draait als één Docker-container (gemaakt voor Unraid), zonder extra hardware.
 
 1. **Docker → Add Container → Template**: plak deze URL bij *Template repositories* (onder *Docker → Template
    repositories*) of gebruik hem direct:
-   `https://raw.githubusercontent.com/__OWNER__/sonos-sendspin-bridge/main/unraid/sonos-sendspin-bridge.xml`
+   `https://raw.githubusercontent.com/Rendermaster69/sonos-sendspin-bridge/main/unraid/sonos-sendspin-bridge.xml`
 
    Handmatig kan ook:
-   - Repository: `ghcr.io/__OWNER__/sonos-sendspin-bridge:latest`
+   - Repository: `ghcr.io/rendermaster69/sonos-sendspin-bridge:latest`
    - Network type: **Host**. Dit is nodig voor mDNS en Sonos-discovery.
    - Path: `/config` → `/mnt/user/appdata/sonos-sendspin-bridge`
 2. Vul eventueel **Sonos-zones (snelstart)** in, bijvoorbeeld `Woonkamer,Zolder`, en de **Music Assistant URL**.

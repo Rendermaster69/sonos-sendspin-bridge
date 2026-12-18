@@ -1,18 +1,18 @@
 <?xml version="1.0"?>
 <Container version="2">
   <Name>sonos-sendspin-bridge</Name>
-  <Repository>ghcr.io/__OWNER__/sonos-sendspin-bridge:latest</Repository>
-  <Registry>https://github.com/__OWNER__/sonos-sendspin-bridge/pkgs/container/sonos-sendspin-bridge</Registry>
+  <Repository>ghcr.io/rendermaster69/sonos-sendspin-bridge:latest</Repository>
+  <Registry>https://github.com/Rendermaster69/sonos-sendspin-bridge/pkgs/container/sonos-sendspin-bridge</Registry>
   <Network>host</Network>
   <Shell>sh</Shell>
   <Privileged>false</Privileged>
-  <Support>https://github.com/__OWNER__/sonos-sendspin-bridge/issues</Support>
-  <Project>https://github.com/__OWNER__/sonos-sendspin-bridge</Project>
+  <Support>https://github.com/Rendermaster69/sonos-sendspin-bridge/issues</Support>
+  <Project>https://github.com/Rendermaster69/sonos-sendspin-bridge</Project>
   <Overview>Speel Music Assistant Sendspin-streams synchroon en lossless af op Sonos-speakers (ook oude S1-speakers zoals de ZP100). Elke Sonos verschijnt in Music Assistant als Sendspin-speler, zodat je hem kunt groeperen met je Shield of andere spelers. Automatische latency- en driftmeting, kalibratie met je telefoon, extra vertraging per zone en line-in-routing. Host-netwerk is nodig voor mDNS en Sonos-discovery.</Overview>
   <Category>MediaServer:Music</Category>
   <WebUI>http://[IP]:[PORT:8786]/</WebUI>
-  <TemplateURL>https://raw.githubusercontent.com/__OWNER__/sonos-sendspin-bridge/main/unraid/sonos-sendspin-bridge.xml</TemplateURL>
-  <Icon>https://raw.githubusercontent.com/__OWNER__/sonos-sendspin-bridge/main/unraid/icon.png</Icon>
+  <TemplateURL>https://raw.githubusercontent.com/Rendermaster69/sonos-sendspin-bridge/main/unraid/sonos-sendspin-bridge.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/Rendermaster69/sonos-sendspin-bridge/main/unraid/icon.png</Icon>
   <ExtraParams/>
   <PostArgs/>
   <Config Name="Config" Target="/config" Default="/mnt/user/appdata/sonos-sendspin-bridge" Mode="rw" Description="Configuratie, sleutels en certificaat. config.yaml wordt ook vanuit de web-UI bewerkt." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/sonos-sendspin-bridge</Config>
