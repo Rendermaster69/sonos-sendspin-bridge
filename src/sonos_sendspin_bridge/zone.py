@@ -1,0 +1,526 @@
+"""A zone: one Sendspin player in Music Assistant, played by one Sonos (group)."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import secrets
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from aiohttp import web
+from aiosendspin.models.core import ServerCommandPayload, StreamStartMessage
+from aiosendspin.models.types import PlayerCommand
+
+from .audio import apply_gain, chirp_b, pcm_to_int16, test_tone, volume_to_gain, wav_stream_header
+from .buffer import ContentBuffer
+from .calibration import ChirpTracker
+from .config import ZoneConfig
+from .measure import PositionLock
+from .sendspin_link import LinkHandlers, SendspinLink
+from .sonos import SonosDirectory, SonosSpeaker
+from .timing import ContentCursor, PlaybackModel
+
+logger = logging.getLogger(__name__)
+
+BLOCK_MS = 20
+WAV_DATA_BYTES = 0x7FFFFF00  # what the WAV header announces (about 3 hours)
+
+
+class Zone:
+    def __init__(
+        self,
+        cfg: ZoneConfig,
+        *,
+        data_dir: Path,
+        directory: SonosDirectory,
+        stream_base_url: Callable[[], str],
+        connection_mode: str,
+        server_url: str,
+        listen_port: int,
+        unpaired_access: bool,
+    ) -> None:
+        self.cfg = cfg
+        self.id = cfg.zone_id
+        self.rate = cfg.sample_rate
+        self.directory = directory
+        self.stream_base_url = stream_base_url
+        self.buffer = ContentBuffer(self.rate)
+        self.cursor = ContentCursor(hard_threshold=int(self.rate * 0.025))
+        self.lock = PositionLock()
+        self.model: PlaybackModel | None = None
+        self.chirps = ChirpTracker(self.rate)
+        self.speaker: SonosSpeaker | None = None
+        self.stream_active = False
+        self.session_id = 0
+        self.session_token = ""
+        self.session_started: float | None = None
+        self.owned = False
+        self.last_activity = time.monotonic()
+        self.calibration_until = 0.0
+        self.last_error: str | None = None
+        self.stats: dict[str, Any] = {"underruns": 0, "blocks": 0, "bytes": 0, "sonos_starts": 0}
+        self._tone: np.ndarray | None = None
+        self._tone_pos = 0
+        self._data_event = asyncio.Event()
+        self._sonos_lock = asyncio.Lock()
+        self._tasks: list[asyncio.Task] = []
+        self._rate_warned = False
+        self._last_sonos_volume: int | None = None
+        self._t_conn_us: int | None = None
+        self._last_restart = 0.0
+        self.link = SendspinLink(
+            name=cfg.name,
+            data_dir=data_dir,
+            sample_rate=self.rate,
+            mode=connection_mode,
+            server_url=server_url,
+            listen_port=listen_port,
+            unpaired_access=unpaired_access,
+            lead_time_ms=self.lead_time_ms,
+            handlers=LinkHandlers(
+                on_chunk=self._on_chunk,
+                on_stream_start=self._on_stream_start,
+                on_stream_end=self._on_stream_end,
+                on_stream_clear=self._on_stream_clear,
+                on_command=self._on_command,
+                on_disconnect=self._on_disconnect,
+            ),
+        )
+
+    # -- helpers ----------------------------------------------------------------
+
+    @property
+    def lead_time_ms(self) -> float:
+        return float(self.cfg.prefill_ms + self.cfg.lead_margin_ms)
+
+    def now_us(self) -> int:
+        client = self.link.client
+        return client.now_us() if client is not None else time.monotonic_ns() // 1000
+
+    @property
+    def stream_path(self) -> str:
+        return f"/stream/{self.id}.{'flac' if self.cfg.codec == 'flac' else 'wav'}"
+
+    def _is_our_uri(self, uri: str) -> bool:
+        return self.stream_path in uri
+
+    # -- lifecycle --------------------------------------------------------------
+
+    async def start(self) -> None:
+        await self.link.start()
+        self._tasks.append(asyncio.create_task(self._monitor_loop(), name=f"monitor-{self.id}"))
+        self._tasks.append(asyncio.create_task(self._position_loop(), name=f"position-{self.id}"))
+
+    async def stop(self) -> None:
+        self.session_id += 1  # ends any running stream writer
+        for t in self._tasks:
+            t.cancel()
+        for t in self._tasks:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await t
+        await self.link.stop()
+
+    # -- Sendspin events ----------------------------------------------------------
+
+    def _on_chunk(self, server_ts_us: int, data: bytes, fmt: Any) -> None:
+        pcm = fmt.pcm_format
+        if pcm.sample_rate != self.rate and not self._rate_warned:
+            self._rate_warned = True
+            logger.warning("[%s] server sent %d Hz, expected %d Hz", self.id, pcm.sample_rate, self.rate)
+        frames = pcm_to_int16(data, pcm.bit_depth, pcm.channels)
+        self.buffer.add(server_ts_us, frames)
+        if self.calibrating:
+            self.chirps.feed(round(self.buffer.ts_to_index(server_ts_us)), frames)
+        self._data_event.set()
+
+    def _on_stream_start(self, message: StreamStartMessage) -> None:
+        if message.payload.player is None:
+            return
+        self.buffer.clear()
+        self.cursor.reset()
+        self.stream_active = True
+        self.last_activity = time.monotonic()
+        logger.info("[%s] stream start", self.id)
+        if self.cfg.takeover:
+            asyncio.get_running_loop().create_task(self.ensure_sonos_playing())
+
+    def _on_stream_end(self, roles: list[str] | None) -> None:
+        if roles is not None and "player" not in roles:
+            return
+        self.stream_active = False
+        self.buffer.clear()
+        self.cursor.reset()
+        self.last_activity = time.monotonic()
+        logger.info("[%s] stream end", self.id)
+
+    def _on_stream_clear(self, roles: list[str] | None) -> None:
+        if roles is None or "player" in roles:
+            self.buffer.clear()
+            self.cursor.reset()
+
+    def _on_disconnect(self) -> None:
+        self.stream_active = False
+        self.buffer.clear()
+        self.cursor.reset()
+
+    def _on_command(self, payload: ServerCommandPayload) -> None:
+        cmd = payload.player
+        if cmd is None:
+            return
+        volume, muted = self.link.volume, self.link.muted
+        if cmd.command == PlayerCommand.VOLUME and cmd.volume is not None:
+            volume = cmd.volume
+        elif cmd.command == PlayerCommand.MUTE and cmd.mute is not None:
+            muted = cmd.mute
+        elif cmd.command in (PlayerCommand.SET_OUTPUT_DELAY, PlayerCommand.SET_STATIC_DELAY):
+            logger.info("[%s] Music Assistant set output delay to %s ms", self.id, cmd.output_delay_ms)
+            return
+        else:
+            return
+        self.link.save_state(volume=volume, muted=muted)
+        asyncio.get_running_loop().create_task(self._apply_volume(volume, muted))
+
+    async def _apply_volume(self, volume: int, muted: bool) -> None:
+        try:
+            if self.cfg.volume_mode == "sonos" and self.speaker is not None:
+                target = round(volume * self.cfg.max_volume / 100)
+                await self.speaker.set_volume(target)
+                await self.speaker.set_mute(muted)
+                self._last_sonos_volume = target
+            await self.link.report_volume(volume, muted)
+        except Exception as err:  # noqa: BLE001
+            self.last_error = f"volume: {err}"
+            logger.warning("[%s] could not set volume: %s", self.id, err)
+
+    # -- Sonos control ------------------------------------------------------------
+
+    async def resolve_speaker(self) -> SonosSpeaker | None:
+        if self.speaker is None:
+            device = await self.directory.resolve(self.cfg.speaker)
+            if device is None:
+                self.last_error = f"Sonos '{self.cfg.speaker}' niet gevonden"
+                logger.warning("[%s] %s", self.id, self.last_error)
+                return None
+            self.speaker = SonosSpeaker(device)
+        return self.speaker
+
+    async def ensure_sonos_playing(self, force: bool = False) -> bool:
+        async with self._sonos_lock:
+            speaker = await self.resolve_speaker()
+            if speaker is None:
+                return False
+            try:
+                if not force and self.session_writer_running and self._is_our_uri(await speaker.current_uri()):
+                    return True
+                if self.cfg.members:
+                    members = [d for m in self.cfg.members if (d := await self.directory.resolve(m)) is not None]
+                    await speaker.group_with(members)
+                self.session_token = secrets.token_hex(4)
+                url = f"{self.stream_base_url()}{self.stream_path}?s={self.session_token}"
+                mime = "audio/flac" if self.cfg.codec == "flac" else "audio/wav"
+                await speaker.play_stream(url, title=self.cfg.name, mime=mime)
+                self.stats["sonos_starts"] += 1
+                self.owned = True
+                self.last_error = None
+                logger.info("[%s] Sonos %s playing %s", self.id, speaker.name, url)
+                if self.cfg.volume_mode == "sonos":
+                    await self._apply_volume(self.link.volume, self.link.muted)
+                return True
+            except Exception as err:  # noqa: BLE001
+                self.last_error = f"Sonos starten mislukt: {err}"
+                logger.warning("[%s] %s", self.id, self.last_error)
+                return False
+
+    async def stop_sonos(self) -> None:
+        self.session_id += 1
+        if self.speaker is not None:
+            with contextlib.suppress(Exception):
+                await self.speaker.stop()
+        self.owned = False
+
+    @property
+    def session_writer_running(self) -> bool:
+        return self.model is not None
+
+    @property
+    def calibrating(self) -> bool:
+        return time.monotonic() < self.calibration_until
+
+    def arm_calibration(self, seconds: float = 90.0) -> None:
+        self.chirps.reset()
+        self.calibration_until = time.monotonic() + seconds
+
+    def disarm_calibration(self) -> None:
+        self.calibration_until = 0.0
+
+    def play_test_tone(self, seconds: float = 3.0, freq: float = 440.0) -> None:
+        self._tone = test_tone(self.rate, seconds, freq)
+        self._tone_pos = 0
+
+    def relock(self) -> None:
+        self.lock.reset()
+
+    def set_extra_delay(self, ms: float) -> None:
+        self.cfg.extra_delay_ms = max(-5000.0, min(5000.0, float(ms)))
+
+    # -- the stream the Sonos plays -------------------------------------------------
+
+    async def serve(self, request: web.Request) -> web.StreamResponse:
+        mime = "audio/flac" if self.cfg.codec == "flac" else "audio/wav"
+        headers = {"Content-Type": mime, "Cache-Control": "no-cache, no-store", "Connection": "close"}
+        if request.method == "HEAD":
+            return web.Response(headers=headers)
+        self.session_id += 1
+        sid = self.session_id
+        t_conn = self.now_us()
+        self._t_conn_us = t_conn
+        model = PlaybackModel(self.rate, p0_us=t_conn + self.cfg.startup_latency_ms * 1000.0)
+        self.model = model
+        self.lock.reset()
+        self.cursor.reset()
+        self.session_started = time.monotonic()
+        self.owned = True
+        resp = web.StreamResponse(headers=headers)
+        await resp.prepare(request)
+        logger.info("[%s] Sonos connected from %s", self.id, request.remote)
+        encoder: asyncio.subprocess.Process | None = None
+        pump: asyncio.Task | None = None
+        try:
+            if self.cfg.codec == "flac":
+                encoder, pump = await self._start_flac(resp)
+            else:
+                await resp.write(wav_stream_header(self.rate))
+            await self._write_loop(sid, model, resp, encoder)
+        except (ConnectionResetError, ConnectionError, asyncio.CancelledError, RuntimeError) as err:
+            logger.info("[%s] Sonos stream closed (%s)", self.id, type(err).__name__)
+        finally:
+            if encoder is not None:
+                with contextlib.suppress(Exception):
+                    encoder.kill()
+            if pump is not None:
+                pump.cancel()
+            if sid == self.session_id:
+                self.model = None
+                self.owned = False
+                asyncio.get_running_loop().create_task(self._after_sonos_disconnect())
+        return resp
+
+    async def _after_sonos_disconnect(self) -> None:
+        """The Sonos dropped our stream by itself: reconnect, unless someone picked another source."""
+        await asyncio.sleep(1.0)
+        if self.session_writer_running or self.speaker is None:
+            return
+        if not (self.stream_active or self.cfg.keep_alive) or time.monotonic() - self._last_restart < 10:
+            return
+        try:
+            uri = await self.speaker.current_uri()
+        except Exception:  # noqa: BLE001
+            return
+        if self._is_our_uri(uri):
+            logger.info("[%s] Sonos dropped the stream, reconnecting", self.id)
+            self._last_restart = time.monotonic()
+            await self.ensure_sonos_playing(force=True)
+
+    async def _start_flac(self, resp: web.StreamResponse) -> tuple[asyncio.subprocess.Process, asyncio.Task]:
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-f", "s16le", "-ar", str(self.rate), "-ac", "2", "-i", "pipe:0",
+            "-f", "flac", "-compression_level", "0", "-frame_size", "1024", "pipe:1",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        )
+
+        async def _pump() -> None:
+            assert proc.stdout is not None
+            while data := await proc.stdout.read(16384):
+                await resp.write(data)
+
+        return proc, asyncio.create_task(_pump())
+
+    async def _write_loop(
+        self, sid: int, model: PlaybackModel, resp: web.StreamResponse, encoder: asyncio.subprocess.Process | None
+    ) -> None:
+        block = self.rate * BLOCK_MS // 1000
+        n = 0
+        while sid == self.session_id:
+            prefill_us = self.cfg.prefill_ms * 1000.0
+            write_at = model.audible_time_us(n) - prefill_us
+            delay = (write_at - self.now_us()) / 1e6
+            if delay > 0:
+                await asyncio.sleep(delay)
+            frames = await self._render_block(n, block, model)
+            data = frames.astype("<i2").tobytes()
+            if encoder is not None:
+                assert encoder.stdin is not None
+                encoder.stdin.write(data)
+                await encoder.stdin.drain()
+            else:
+                await resp.write(data)
+            n += block
+            self.stats["blocks"] += 1
+            self.stats["bytes"] += len(data)
+
+    async def _render_block(self, n: int, count: int, model: PlaybackModel) -> np.ndarray:
+        client = self.link.client
+        audible = model.audible_time_us(n)
+        if not (self.stream_active and client is not None and client.is_time_synchronized()):
+            self.cursor.reset()
+            return self._mix_tone(np.zeros((count, 2), dtype=np.int16))
+        server_t = client.compute_server_time(int(audible - self.cfg.extra_delay_ms * 1000.0))
+        start = self.cursor.plan(self.buffer.ts_to_index(server_t))
+        end = start + count
+        # Data should already be here (we asked for lead time); if the stream has
+        # begun but this block is not complete yet, wait while the Sonos still has
+        # enough queued.
+        deadline = audible - min(300_000.0, self.cfg.prefill_ms * 500.0)
+        while self.stream_active:
+            first, last = self.buffer.start_index, self.buffer.end_index
+            if first is None or last is None or end <= last or end <= first:
+                break
+            remaining = (deadline - self.now_us()) / 1e6
+            if remaining <= 0:
+                self.stats["underruns"] += 1
+                break
+            self._data_event.clear()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._data_event.wait(), timeout=min(remaining, 0.05))
+        frames, _covered = self.buffer.read(start, count)
+        self.cursor.advance(count)
+        self.buffer.discard_before(start - self.rate)
+        if self.calibrating:
+            frames = self._calibration_frames(start, end)
+        elif self.cfg.volume_mode == "software":
+            frames = apply_gain(frames, volume_to_gain(self.link.volume, self.link.muted))
+        return frames
+
+    def _calibration_frames(self, start: int, end: int) -> np.ndarray:
+        out = np.zeros((end - start, 2), dtype=np.int16)
+        b = (chirp_b(self.rate) * 0.5 * 32767).astype(np.int16)
+        for onset in self.chirps.onsets_in(start, end):
+            a = max(start, onset)
+            z = min(end, onset + len(b))
+            if z > a:
+                seg = b[a - onset : z - onset]
+                out[a - start : z - start, 0] = seg
+                out[a - start : z - start, 1] = seg
+        return out
+
+    def _mix_tone(self, frames: np.ndarray) -> np.ndarray:
+        if self._tone is None:
+            return frames
+        chunk = self._tone[self._tone_pos : self._tone_pos + len(frames)]
+        frames[: len(chunk)] = chunk
+        self._tone_pos += len(frames)
+        if self._tone_pos >= len(self._tone):
+            self._tone = None
+        return frames
+
+    # -- background loops -----------------------------------------------------------
+
+    async def _position_loop(self) -> None:
+        """Poll the Sonos position around its second ticks to measure latency/drift."""
+        while True:
+            try:
+                model = self.model
+                if not (self.cfg.auto_measure and model is not None and self.speaker is not None):
+                    await asyncio.sleep(0.5)
+                    continue
+                at = self.lock.next_poll_at(self.now_us())
+                wait = (at - self.now_us()) / 1e6
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                if model is not self.model:
+                    continue
+                t0, t1, rel, uri = await self.speaker.position_poll(self.now_us)
+                if not self._is_our_uri(uri):
+                    continue
+                self.lock.add_poll(t0, t1, rel)
+                est = self.lock.estimate()
+                if est is not None and model is self.model and abs(est.p0_us - model.p0_us) < 15_000_000:
+                    # p0 and period come as a pair: apply both (period is nominal until drift is fitted).
+                    model.update(p0_us=est.p0_us, rate=self.rate * 1_000_000.0 / est.period_us)
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:  # noqa: BLE001
+                logger.debug("[%s] position poll failed: %s", self.id, err)
+                await asyncio.sleep(1.0)
+
+    async def _monitor_loop(self) -> None:
+        """Idle handling, Sonos ownership and volume changes made on the Sonos itself."""
+        while True:
+            await asyncio.sleep(3.0)
+            try:
+                if self.speaker is None:
+                    await self.resolve_speaker()
+                    continue
+                idle_for = time.monotonic() - self.last_activity
+                model = self.model
+                if model is not None:
+                    # Restart before the Sonos reaches the end the WAV header announced,
+                    # preferably during silence.
+                    played_s = (self.now_us() - model.p0_us) / 1e6
+                    left_s = WAV_DATA_BYTES / (self.rate * 4) - played_s
+                    if left_s < 20 or (left_s < 900 and not self.stream_active):
+                        logger.info("[%s] renewing the Sonos stream (%.0f s left)", self.id, left_s)
+                        self._last_restart = time.monotonic()
+                        await self.ensure_sonos_playing(force=True)
+                        continue
+                if self.session_writer_running and not self.stream_active:
+                    limit = self.cfg.idle_timeout_s if self.cfg.keep_alive else 15
+                    if limit and idle_for > limit:
+                        logger.info("[%s] idle for %.0fs, stopping Sonos stream", self.id, idle_for)
+                        await self.stop_sonos()
+                        continue
+                if self.cfg.volume_mode == "sonos" and self.session_writer_running:
+                    vol, muted = await self.speaker.get_volume()
+                    if self._last_sonos_volume is not None and vol != self._last_sonos_volume and self.cfg.max_volume:
+                        mapped = min(100, round(vol * 100 / self.cfg.max_volume))
+                        await self.link.report_volume(mapped, muted)
+                    self._last_sonos_volume = vol
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:  # noqa: BLE001
+                logger.debug("[%s] monitor error: %s", self.id, err)
+
+    # -- status -----------------------------------------------------------------------
+
+    def status(self) -> dict[str, Any]:
+        model = self.model
+        latency_ms = None
+        if model is not None and self._t_conn_us is not None:
+            latency_ms = round((model.p0_us - self._t_conn_us) / 1000.0)
+        lock = self.lock.status()
+        return {
+            "id": self.id,
+            "name": self.cfg.name,
+            "speaker": self.cfg.speaker,
+            "speaker_ip": self.speaker.ip if self.speaker else None,
+            "members": self.cfg.members,
+            "sendspin": {
+                "connected": self.link.connected,
+                "server": self.link.server_name,
+                "pairing_code": self.link.pairing_code,
+                "time_synced": bool(self.link.client and self.link.client.is_time_synchronized()),
+                "output_delay_ms": self.link.client.output_delay_ms if self.link.client else None,
+                "lead_time_ms": self.lead_time_ms,
+                "error": self.link.last_error,
+            },
+            "stream_active": self.stream_active,
+            "sonos_streaming": self.session_writer_running,
+            "measured": bool(model and model.measured),
+            "drift_ppm": round(model.drift_ppm, 1) if model else None,
+            "sonos_latency_ms": latency_ms,
+            "prefill_ms": self.cfg.prefill_ms,
+            "lock": lock,
+            "volume": self.link.volume,
+            "muted": self.link.muted,
+            "extra_delay_ms": self.cfg.extra_delay_ms,
+            "calibrating": self.calibrating,
+            "cursor": {"jumps": self.cursor.jumps, "slips": self.cursor.slips},
+            "stats": self.stats,
+            "error": self.last_error,
+        }

@@ -1,0 +1,37 @@
+# Sonos Sendspin Bridge - example configuration.
+# Copy to /config/config.yaml (the Unraid appdata folder), or set everything in the web UI.
+# Environment variables (Unraid template) override the values in this file.
+
+# listen  = Music Assistant finds the bridge players itself via mDNS (recommended)
+# connect = the bridge connects to the Music Assistant Sendspin server below
+connection_mode: listen
+ma_sendspin_url: ws://127.0.0.1:8927/sendspin
+
+ma_url: http://192.168.1.10:8095      # only for the link in the web UI
+advertise_ip: ""                      # IP the Sonos players use to reach this container (empty = auto)
+sonos_ips: []                         # e.g. [192.168.1.20, 192.168.1.21] if discovery fails
+base_port: 8930                       # first Sendspin port; zone 2 gets 8931, and so on
+http_port: 8786                       # web UI and the audio stream for the Sonos
+https_port: 8787                      # phone calibration page (0 = off)
+unpaired_access: true                 # Music Assistant may connect without a pairing code
+ui_password: ""                       # optional, user name: admin
+ha_url: ""                            # reserved for Home Assistant features
+ha_token: ""
+log_level: INFO
+
+zones:
+  - speaker: Woonkamer                # Sonos room name or IP that plays the stream
+    name: Woonkamer (Sonos bridge)    # player name in Music Assistant
+    members: []                       # extra Sonos rooms grouped natively with it, e.g. [Slaapkamer]
+    extra_delay_ms: 0                 # your own fine-tuning: + plays the Sonos later, - earlier
+    prefill_ms: 1500                  # audio queued inside the Sonos; lower = less delay, higher = steadier
+    startup_latency_ms: 600           # first guess until the automatic measurement locks
+    lead_margin_ms: 400               # extra lead time asked from Music Assistant
+    auto_measure: true                # measure latency and clock drift via the Sonos position
+    volume_mode: sonos                # sonos | software | fixed
+    max_volume: 100                   # cap for the Sonos hardware volume (%)
+    keep_alive: true                  # keep the Sonos stream open (silent) between songs
+    idle_timeout_s: 0                 # stop the Sonos after this many idle seconds (0 = never)
+    takeover: true                    # start the Sonos automatically when Music Assistant plays
+    codec: wav                        # wav (lossless, lowest CPU) | flac (lossless, less bandwidth)
+    sample_rate: 44100                # 44100 | 48000

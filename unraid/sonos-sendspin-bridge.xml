@@ -1,0 +1,32 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>sonos-sendspin-bridge</Name>
+  <Repository>ghcr.io/__OWNER__/sonos-sendspin-bridge:latest</Repository>
+  <Registry>https://github.com/__OWNER__/sonos-sendspin-bridge/pkgs/container/sonos-sendspin-bridge</Registry>
+  <Network>host</Network>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/__OWNER__/sonos-sendspin-bridge/issues</Support>
+  <Project>https://github.com/__OWNER__/sonos-sendspin-bridge</Project>
+  <Overview>Speel Music Assistant Sendspin-streams synchroon en lossless af op Sonos-speakers (ook oude S1-speakers zoals de ZP100). Elke Sonos verschijnt in Music Assistant als Sendspin-speler, zodat je hem kunt groeperen met je Shield of andere spelers. Automatische latency- en driftmeting, kalibratie met je telefoon, extra vertraging per zone en line-in-routing. Host-netwerk is nodig voor mDNS en Sonos-discovery.</Overview>
+  <Category>MediaServer:Music</Category>
+  <WebUI>http://[IP]:[PORT:8786]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/__OWNER__/sonos-sendspin-bridge/main/unraid/sonos-sendspin-bridge.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/__OWNER__/sonos-sendspin-bridge/main/unraid/icon.png</Icon>
+  <ExtraParams/>
+  <PostArgs/>
+  <Config Name="Config" Target="/config" Default="/mnt/user/appdata/sonos-sendspin-bridge" Mode="rw" Description="Configuratie, sleutels en certificaat. config.yaml wordt ook vanuit de web-UI bewerkt." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/sonos-sendspin-bridge</Config>
+  <Config Name="Sonos-zones (snelstart)" Target="SONOS_ZONES" Default="" Mode="" Description="Kommagescheiden Sonos-kamers, bv. Woonkamer,Zolder. Alleen gebruikt zolang er nog geen zones zijn; daarna beheer je zones in de web-UI." Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="Webpoort" Target="WEB_PORT" Default="8786" Mode="" Description="Web-UI en de audiostream voor de Sonos." Type="Variable" Display="always" Required="false" Mask="false">8786</Config>
+  <Config Name="Music Assistant URL" Target="MA_URL" Default="" Mode="" Description="Bijvoorbeeld http://192.168.1.10:8095 (alleen voor de link in de web-UI)." Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="Verbindingsmodus" Target="CONNECTION_MODE" Default="" Mode="" Description="Leeg = web-UI-instelling. listen: Music Assistant vindt de spelers via mDNS (aanbevolen). connect: de bridge verbindt met MA_SENDSPIN_URL." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="MA Sendspin-URL" Target="MA_SENDSPIN_URL" Default="" Mode="" Description="Alleen bij connect-modus, bv. ws://127.0.0.1:8927/sendspin." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="HTTPS-poort (kalibratie)" Target="HTTPS_PORT" Default="" Mode="" Description="Leeg = 8787. 0 schakelt de telefoon-kalibratiepagina uit." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Eerste Sendspin-poort" Target="BASE_PORT" Default="" Mode="" Description="Leeg = 8930. Elke zone krijgt de volgende poort." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="IP van deze server" Target="ADVERTISE_IP" Default="" Mode="" Description="IP waarop de Sonos-speakers deze container bereiken. Leeg = automatisch." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Sonos-IP's" Target="SONOS_IPS" Default="" Mode="" Description="Kommagescheiden, alleen nodig als Sonos-discovery niet werkt." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Wachtwoord web-UI" Target="UI_PASSWORD" Default="" Mode="" Description="Optioneel; gebruikersnaam is admin." Type="Variable" Display="advanced" Required="false" Mask="true"/>
+  <Config Name="Home Assistant URL" Target="HA_URL" Default="" Mode="" Description="Gereserveerd voor Home Assistant-functies." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Home Assistant token" Target="HA_TOKEN" Default="" Mode="" Description="Long-lived access token. Wordt niet in config.yaml opgeslagen." Type="Variable" Display="advanced" Required="false" Mask="true"/>
+  <Config Name="Logniveau" Target="LOG_LEVEL" Default="" Mode="" Description="Leeg = INFO. DEBUG voor probleemoplossing." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+</Container>

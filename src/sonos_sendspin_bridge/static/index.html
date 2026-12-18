@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sonos Sendspin Bridge</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <h1>Sonos Sendspin Bridge</h1>
+  <span class="meta" id="meta"></span>
+</header>
+<main>
+  <section>
+    <div class="zone-head"><h2>Zones</h2><button id="refresh">Vernieuwen</button></div>
+    <p class="help">Elke zone verschijnt in Music Assistant als een Sendspin-speler. Zet die in een groep met je Shield
+      en de Sonos speelt synchroon mee. "Extra vertraging": positief speelt de Sonos later, negatief eerder.</p>
+    <div class="zones" id="zones"></div>
+  </section>
+
+  <section class="card">
+    <h2>Zone toevoegen</h2>
+    <div class="row">
+      <select id="new-speaker"><option value="">Kies een Sonos…</option></select>
+      <button id="scan">Sonos zoeken</button>
+      <input id="new-name" placeholder="Naam in Music Assistant (optioneel)">
+      <button class="primary" id="add-zone">Toevoegen</button>
+    </div>
+    <p class="help">Geen Sonos gevonden? Vul de IP-adressen in bij "Algemene instellingen → Sonos-IP's", of typ een IP als speaker.</p>
+    <div class="row"><input id="new-speaker-manual" placeholder="…of typ kamernaam / IP"></div>
+  </section>
+
+  <section class="card">
+    <h2>Line-in (aux / microfoon met preamp)</h2>
+    <p class="help">Speelt de line-in van een Sonos af op andere kamers, via Sonos zelf (ongecomprimeerd als je in de
+      Sonos-app bij line-in "Ongecomprimeerd" kiest). Een microfoon met preamp op de line-in werkt zo als omroepinstallatie.
+      De line-in doorsturen naar Music Assistant of Home Assistant Voice kan Sonos niet: zie de README.</p>
+    <div class="row">
+      <label>Bron <select id="li-source"></select></label>
+      <label>Niveau <input id="li-level" type="range" min="0" max="10" value="5"> <span id="li-level-v">5</span></label>
+    </div>
+    <div class="row" id="li-targets"></div>
+    <div class="row">
+      <button class="primary" id="li-play">Afspelen</button>
+      <button id="li-stop">Stoppen</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Fijnafstemming met je telefoon</h2>
+    <p class="help" id="cal-help"></p>
+  </section>
+
+  <section class="card">
+    <h2>Algemene instellingen</h2>
+    <div class="form" id="global-form"></div>
+    <div class="row"><button class="primary" id="save-global">Opslaan</button><span class="help" id="global-note"></span></div>
+  </section>
+</main>
+<div id="toast"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
