@@ -46,3 +46,6 @@ code { background: var(--bg); padding: 1px 5px; border-radius: 4px; font-size: 1
 .pair { font-size: 22px; letter-spacing: 2px; font-weight: 600; }
 #toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: var(--text); color: var(--bg); padding: 8px 14px; border-radius: 8px; opacity: 0; transition: opacity .2s; pointer-events: none; }
 #toast.show { opacity: .95; }
+table.plan { border-collapse: collapse; width: 100%; font-size: 14px; font-variant-numeric: tabular-nums; }
+table.plan th, table.plan td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+meter { width: 160px; }

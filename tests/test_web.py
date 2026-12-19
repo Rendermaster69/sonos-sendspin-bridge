@@ -12,6 +12,7 @@ from aiohttp import ClientSession
 
 from sonos_sendspin_bridge.app import Bridge
 from sonos_sendspin_bridge.audio import chirp_a, chirp_b
+from sonos_sendspin_bridge.web import CLOCK
 
 AUTH = {"Authorization": "Basic " + base64.b64encode(b"admin:geheim").decode()}
 
@@ -58,19 +59,47 @@ async def test_web_api(tmp_path: Path) -> None:
                 assert r.status == 200
             assert bridge.zones[zone_id].cfg.max_volume == 60  # applied without restart
 
-            # Calibration upload: Sonos chirp 25 ms after the reference chirp.
-            rate = 48000
-            sig = np.random.default_rng(0).normal(0, 0.01, rate * 6)
-            for k in range(5):
-                i = int((0.4 + k) * rate)
-                j = i + int(0.025 * rate)
-                sig[i : i + len(chirp_a(rate))] += chirp_a(rate) * 0.4
-                sig[j : j + len(chirp_b(rate))] += chirp_b(rate) * 0.3
-            body = sig.astype("<f4").tobytes()
-            async with s.post(f"{base}/api/zones/{zone_id}/calibration/analyze?rate={rate}&apply=1", data=body) as r:
-                res = await r.json()
-                assert res["ok"] and abs(res["offset_ms"] - 25) < 1
-                assert abs(res["applied_extra_delay_ms"] - 5) < 1  # 30 - 25
+            # Walk-around calibration: start, clock sync, one reference measurement, apply.
+            async with s.post(base + "/api/calibration/start", json={"seconds": 300}) as r:
+                st = await r.json()
+                assert r.status == 200 and st["active"] and st["zones"][0]["id"] == zone_id
+            async with s.ws_connect(base + "/api/calibration/clock") as ws:
+                await ws.send_json({"c": 1.5})
+                msg = await ws.receive_json()
+                assert msg["c"] == 1.5 and abs(msg["s"] - CLOCK.now_us()) < 1e6
+
+            session = bridge.calibration
+            assert session is not None
+            rate, t0, upf = 48000, CLOCK.now_us() + 5e6, 1e6 / 48000
+            rng = np.random.default_rng(1)
+            ref_times = t0 - 1.5e6 + np.cumsum(rng.uniform(0.7e6, 1.3e6, 10))
+            sonos_times = t0 - 1.2e6 + np.cumsum(rng.uniform(0.7e6, 1.3e6, 10))
+            for t in ref_times:
+                session.log_reference(float(t))
+            for t in sonos_times:
+                session.log_emission(zone_id, float(t), True)
+            sig = rng.normal(0, 0.01, rate * 7)
+            for times, tpl, err_ms in ((ref_times, chirp_a(rate), 61.0), (sonos_times, chirp_b(rate), 18.5)):
+                for t in times:
+                    i = round((t + (err_ms + 120.0) * 1000 - t0) / upf)
+                    if 0 <= i and i + len(tpl) < len(sig):
+                        sig[i : i + len(tpl)] += tpl * 0.3
+            query = f"kind=reference&rate={rate}&t0={t0}&upf={upf}&epoch=e1"
+            async with s.post(f"{base}/api/calibration/measure?{query}", data=sig.astype("<f4").tobytes()) as r:
+                out = await r.json()
+                assert r.status == 200, out
+                m = out["measurement"]
+                assert m["zone"] == zone_id and m["results"]["reference"]["ok"]
+                plan = out["status"]["plan"]
+                assert plan["ok"] and abs(plan["zones"][zone_id]["new_total_ms"] - 42.5) < 0.3
+            async with s.post(base + "/api/calibration/apply") as r:
+                assert r.status == 200
+            assert abs(bridge.cfg.sonos_offset_ms - 12.5) < 0.3  # zone keeps its own +30
+            assert abs(bridge.zones[zone_id].total_delay_ms - 42.5) < 0.3
+            async with s.post(base + "/api/calibration/stop") as r:
+                assert not (await r.json())["active"]
+            async with s.get(base + "/static/recorder-worklet.js") as r:
+                assert r.status == 200
 
             async with s.put(base + "/api/config", json={"ui_password": "geheim", "ha_token": "abc"}) as r:
                 assert r.status == 200
@@ -86,11 +115,13 @@ async def test_web_api(tmp_path: Path) -> None:
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
             async with s.get(f"https://127.0.0.1:{https}/calibrate", ssl=ctx, headers=AUTH) as r:
+                assert r.status == 200 and "calibrate.js" in await r.text()
+            async with s.get(f"https://127.0.0.1:{https}/static/calibrate.js", ssl=ctx, headers=AUTH) as r:
                 assert r.status == 200 and "getUserMedia" in await r.text()
 
             async with s.delete(f"{base}/api/zones/{zone_id}", headers=AUTH) as r:
                 assert r.status == 200
         saved = cfg.read_text(encoding="utf-8")
-        assert "geheim" in saved and "zones: []" in saved
+        assert "geheim" in saved and "zones: []" in saved and "sonos_offset_ms: 12." in saved
     finally:
         await bridge.stop()

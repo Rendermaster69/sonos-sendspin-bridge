@@ -6,16 +6,18 @@ import asyncio
 import base64
 import dataclasses
 import hmac
+import json
 import logging
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from aiohttp import web
+from aiohttp import WSMsgType, web
+from aiosendspin.clock import RawMonotonicClock
 
 from .audio import calibration_track, test_tone, to_wav_bytes
-from .calibration import analyze_recording
+from .calibration import analyze_measurement
 from .config import BridgeConfig, zone_from_dict
 from .sonos import SonosSpeaker
 
@@ -27,6 +29,8 @@ STATIC = Path(__file__).parent / "static"
 PUBLIC_PREFIXES = ("/stream/", "/media/", "/healthz")
 GLOBAL_KEYS = [f.name for f in dataclasses.fields(BridgeConfig) if f.name != "zones"]
 SECRET_KEYS = ("ha_token", "ui_password")
+NO_RESTART_KEYS = ("ma_url", "ha_url", "ha_token", "ui_password", "log_level", "sonos_offset_ms")
+CLOCK = RawMonotonicClock()  # the clock every Sendspin client (zone) uses
 
 
 @lru_cache(maxsize=4)
@@ -162,12 +166,14 @@ def build_app(bridge: Bridge) -> web.Application:
                 value = bool(value)
             elif isinstance(current, int):
                 value = int(value)
+            elif isinstance(current, float):
+                value = float(value)
             elif isinstance(current, list):
                 value = [v.strip() for v in (value.split(",") if isinstance(value, str) else value) if v.strip()]
             if value != current:
                 setattr(bridge.cfg, key, value)
                 getattr(bridge.cfg, "_file_values", {}).pop(key, None)
-                restart = restart or key not in ("ma_url", "ha_url", "ha_token", "ui_password", "log_level")
+                restart = restart or key not in NO_RESTART_KEYS
         try:
             bridge.cfg.validate()
         except ValueError as err:
@@ -268,32 +274,126 @@ def build_app(bridge: Bridge) -> web.Application:
         zone.play_test_tone()
         return web.json_response({"ok": True})
 
-    @routes.post("/api/zones/{zone}/calibration/arm")
-    async def arm(request: web.Request) -> web.Response:
-        zone = zone_or_404(request)
-        zone.arm_calibration()
-        return web.json_response({"ok": True, "seconds": 90})
+    # -- walk-around calibration -----------------------------------------------------------
 
-    @routes.post("/api/zones/{zone}/calibration/disarm")
-    async def disarm(request: web.Request) -> web.Response:
-        zone_or_404(request).disarm_calibration()
-        return web.json_response({"ok": True})
+    def calibration_status() -> dict[str, Any]:
+        session = bridge.calibration
+        zones = []
+        for zid, zone in bridge.zones.items():
+            st = zone.status()
+            zones.append({
+                "id": zid,
+                "name": zone.cfg.name,
+                "speaker": zone.cfg.speaker,
+                "sonos_streaming": st["sonos_streaming"],
+                "measured": st["measured"],
+                "lock_unavailable": bool(st["lock"].get("unavailable")),
+                "uncertainty_ms": st["lock"].get("uncertainty_ms"),
+                "calibrating": zone.calibrating,
+                "extra_delay_ms": zone.cfg.extra_delay_ms,
+                "total_delay_ms": round(zone.total_delay_ms, 1),
+            })
+        out: dict[str, Any] = {
+            "active": bool(session and session.active),
+            "sonos_offset_ms": bridge.cfg.sonos_offset_ms,
+            "zones": zones,
+            "track": {
+                "44100": f"http://{bridge.ip}:{bridge.cfg.http_port}/media/calibration-44100.wav",
+                "48000": f"http://{bridge.ip}:{bridge.cfg.http_port}/media/calibration-48000.wav",
+            },
+            "session": session.as_dict() if session else None,
+            "plan": None,
+        }
+        if session is not None:
+            out["plan"] = session.plan(bridge.zone_infos(), bridge.cfg.sonos_offset_ms).as_dict()
+        return out
 
-    @routes.post("/api/zones/{zone}/calibration/analyze")
-    async def analyze(request: web.Request) -> web.Response:
-        """Body: raw little-endian float32 mono samples. Query: rate, apply=1."""
-        zone = zone_or_404(request)
-        rate = int(request.query.get("rate", "48000"))
+    @routes.get("/api/calibration")
+    async def calibration_get(_: web.Request) -> web.Response:
+        return web.json_response(calibration_status())
+
+    @routes.post("/api/calibration/start")
+    async def calibration_start(request: web.Request) -> web.Response:
+        data = await body(request) if request.can_read_body else {}
+        seconds = max(60.0, min(3600.0, float(data.get("seconds", 1200))))
+        await bridge.start_calibration(seconds)
+        return web.json_response(calibration_status())
+
+    @routes.post("/api/calibration/stop")
+    async def calibration_stop(_: web.Request) -> web.Response:
+        await bridge.stop_calibration()
+        return web.json_response(calibration_status())
+
+    @routes.post("/api/calibration/measure")
+    async def calibration_measure(request: web.Request) -> web.Response:
+        """Body: little-endian float32 mono samples. Query: kind (reference|room), rate,
+        t0 (bridge time of the first sample, µs), upf (bridge µs per sample), epoch, zone."""
+        session = bridge.calibration
+        if session is None or not session.active:
+            raise web.HTTPConflict(text="Er loopt geen kalibratie; start die eerst.")
+        q = request.query
+        try:
+            kind = q.get("kind", "room")
+            rate = int(q["rate"])
+            t0 = float(q["t0"])
+            upf = float(q["upf"])
+        except (KeyError, ValueError) as err:
+            raise web.HTTPBadRequest(text="rate, t0 en upf zijn verplicht") from err
+        if kind not in ("reference", "room") or not 8000 <= rate <= 192000 or not 0.5e6 / rate < upf < 2e6 / rate:
+            raise web.HTTPBadRequest(text="Ongeldige meting")
+        zone = q.get("zone") or None
+        if zone is not None and zone not in session.zone_ids:
+            raise web.HTTPBadRequest(text="Onbekende zone")
         raw = await request.read()
         samples = np.frombuffer(raw[: len(raw) // 4 * 4], dtype="<f4")
-        result = await asyncio.to_thread(analyze_recording, samples, rate)
-        out = result.as_dict()
-        if result.ok and result.offset_ms is not None and request.query.get("apply") == "1":
-            # Sonos too late -> play earlier (lower extra delay), and vice versa.
-            zone.set_extra_delay(zone.cfg.extra_delay_ms - result.offset_ms)
-            bridge.save()
-            out["applied_extra_delay_ms"] = zone.cfg.extra_delay_ms
-        return web.json_response(out)
+        span = len(samples) * upf
+        schedules = session.schedules(t0 - 2e6, t0 + span + 0.5e6)
+        results = await asyncio.to_thread(analyze_measurement, samples, rate, t0, upf, schedules)
+        measurement = session.add(kind, q.get("epoch", ""), results, zone)
+        bridge.extend_calibration()
+        return web.json_response({"measurement": measurement.as_dict(), "status": calibration_status()})
+
+    @routes.delete("/api/calibration/measurements/{mid:\\d+}")
+    async def calibration_forget(request: web.Request) -> web.Response:
+        if bridge.calibration is not None:
+            bridge.calibration.remove(int(request.match_info["mid"]))
+        return web.json_response(calibration_status())
+
+    @routes.post("/api/calibration/apply")
+    async def calibration_apply(_: web.Request) -> web.Response:
+        session = bridge.calibration
+        if session is None:
+            raise web.HTTPConflict(text="Er loopt geen kalibratie.")
+        plan = session.plan(bridge.zone_infos(), bridge.cfg.sonos_offset_ms)
+        if not plan.ok or plan.sonos_offset_ms is None:
+            raise web.HTTPConflict(text=plan.message)
+        bridge.cfg.sonos_offset_ms = round(plan.sonos_offset_ms, 1)
+        for zid, entry in plan.zones.items():
+            zone = bridge.zones.get(zid)
+            if zone is not None and entry["status"] in ("referentie", "gemeten"):
+                zone.set_extra_delay(entry["new_extra_ms"])
+                zc = bridge.cfg.zone(zid)
+                if zc is not None:
+                    zc.extra_delay_ms = zone.cfg.extra_delay_ms
+        bridge.save()
+        # Measurements were relative to the old delays; start fresh for a check round.
+        session.measurements.clear()
+        return web.json_response({"applied": plan.as_dict(), "status": calibration_status()})
+
+    @routes.get("/api/calibration/clock")
+    async def calibration_clock(request: web.Request) -> web.WebSocketResponse:
+        """Clock sync for the phone: echo its timestamp with ours (µs, the bridge clock)."""
+        ws = web.WebSocketResponse(heartbeat=20)
+        await ws.prepare(request)
+        async for msg in ws:
+            if msg.type != WSMsgType.TEXT:
+                continue
+            try:
+                c = json.loads(msg.data)["c"]
+            except (ValueError, KeyError, TypeError):
+                continue
+            await ws.send_str(json.dumps({"c": c, "s": CLOCK.now_us()}))
+        return ws
 
     # -- Sonos helpers ----------------------------------------------------------------
 

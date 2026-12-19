@@ -100,6 +100,9 @@ class BridgeConfig:
     ha_token: str = ""
     """Home Assistant URL and long-lived token (reserved for HA features)."""
     log_level: str = "INFO"
+    sonos_offset_ms: float = 0.0
+    """Delay correction shared by every Sonos zone (ms), on top of each zone's own
+    extra delay. Set by the calibration; positive plays the Sonos later."""
 
     def zone(self, zone_id: str) -> ZoneConfig | None:
         return next((z for z in self.zones if z.zone_id == zone_id), None)
@@ -107,6 +110,7 @@ class BridgeConfig:
     def validate(self) -> None:
         if self.connection_mode not in ("listen", "connect"):
             raise ValueError("connection_mode must be 'listen' or 'connect'")
+        self.sonos_offset_ms = max(-5_000.0, min(5_000.0, float(self.sonos_offset_ms)))
         ids = [z.zone_id for z in self.zones]
         if len(ids) != len(set(ids)):
             raise ValueError("Zone names must be unique")

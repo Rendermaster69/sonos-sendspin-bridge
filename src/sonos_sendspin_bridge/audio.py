@@ -74,35 +74,50 @@ def chirp(sample_rate: int, duration_s: float, f_start: float, f_end: float) -> 
     return (np.sin(phase) * np.hanning(n)).astype(np.float32)
 
 
-# Two chirps that are easy to tell apart with a matched filter. The calibration
-# track (played by Music Assistant on every player) contains chirp A; during a
-# calibration the bridge replaces it with chirp B on its Sonos output, so a single
-# microphone can hear which device is which.
-CHIRP_A = (900.0, 5200.0)
-CHIRP_B = (5200.0, 900.0)
-CHIRP_SECONDS = 0.04
-CALIBRATION_PERIOD_S = 1.0
+# Two chirps that are easy to tell apart with a matched filter (crosstalk < 8 %).
+# Chirp A is the reference: it is in the calibration track that Music Assistant
+# plays on the reference player (e.g. the Shield). Chirp B is what every Sonos
+# zone plays during a calibration, each zone on its own random schedule, so a
+# phone can tell the zones apart by when their chirps arrive.
+CHIRP_A = (900.0, 5200.0, 0.04)
+CHIRP_B = (8000.0, 1500.0, 0.06)
+TRACK_SEED = 20261218
+TRACK_SECONDS = 180
 
 
 def chirp_a(sample_rate: int) -> np.ndarray:
-    return chirp(sample_rate, CHIRP_SECONDS, *CHIRP_A)
+    f0, f1, seconds = CHIRP_A
+    return chirp(sample_rate, seconds, f0, f1)
 
 
 def chirp_b(sample_rate: int) -> np.ndarray:
-    return chirp(sample_rate, CHIRP_SECONDS, *CHIRP_B)
+    f0, f1, seconds = CHIRP_B
+    return chirp(sample_rate, seconds, f0, f1)
 
 
-def calibration_track(sample_rate: int, seconds: int = 90, amplitude: float = 0.5) -> np.ndarray:
-    """Stereo int16 track: 2 s silence, then chirp A every CALIBRATION_PERIOD_S."""
+def jittered_intervals(rng: np.random.Generator, count: int) -> np.ndarray:
+    """Gaps between calibration chirps: 0.7-1.3 s, never periodic, so arrivals map
+    to emissions without ambiguity even when the phone's own latency is unknown."""
+    return rng.uniform(0.7, 1.3, count)
+
+
+def calibration_onsets_s(seconds: int = TRACK_SECONDS) -> np.ndarray:
+    """Where chirp A starts in the calibration track (seconds)."""
+    rng = np.random.default_rng(TRACK_SEED)
+    times = 2.0 + np.concatenate([[0.0], np.cumsum(jittered_intervals(rng, int(seconds) + 2))])
+    return times[times < seconds - 0.5]
+
+
+def calibration_track(sample_rate: int, seconds: int = TRACK_SECONDS, amplitude: float = 0.5) -> np.ndarray:
+    """Mono int16 track, shape (n, 1): 2 s silence, then chirp A at jittered moments."""
     total = sample_rate * seconds
     out = np.zeros(total, dtype=np.float32)
     a = chirp_a(sample_rate) * amplitude
-    period = round(sample_rate * CALIBRATION_PERIOD_S)
-    start = 2 * sample_rate
-    for pos in range(start, total - len(a), period):
-        out[pos : pos + len(a)] += a
+    for t in calibration_onsets_s(seconds):
+        pos = round(t * sample_rate)
+        out[pos : pos + len(a)] += a[: total - pos]
     pcm = np.clip(out * 32767, -32768, 32767).astype(np.int16)
-    return np.stack([pcm, pcm], axis=1)
+    return pcm.reshape(-1, 1)
 
 
 def test_tone(sample_rate: int, seconds: float, freq: float = 440.0, amplitude: float = 0.2) -> np.ndarray:

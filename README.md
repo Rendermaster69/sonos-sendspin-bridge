@@ -16,8 +16,9 @@ Draait als één Docker-container (gemaakt voor Unraid), zonder extra hardware.
 - **Automatisch meten, zonder microfoon**: de bridge leest de afspeelpositie van de Sonos rond elke secondetik en
   berekent daaruit de latency en de klokdrift. Die wordt per sample gecorrigeerd (één sample overslaan of herhalen,
   dus geen resampling).
-- **Kalibreren met je telefoon**: voor de laatste milliseconden meet je telefoon het verschil tussen de Sonos en een
-  referentiespeler (bijvoorbeeld de Shield). Met één klik pas je de correctie toe.
+- **Rondloop-kalibratie met je telefoon, over alle verdiepingen**: elke Sonos fluit op eigen willekeurige momenten,
+  je telefoon loopt gelijk met de klok van de bridge en meet per kamer. De Woonkamer-meting koppelt alles aan de
+  Shield; de bridge zet daarna een gedeelde Sonos-correctie plus een fijnafstemming per zone.
 - **Extra vertraging per zone**: een schuif van −1000 tot +1000 ms (via de API tot ±5000 ms) om op gehoor bij te
   stellen.
 - **Lage vertraging**: de Sonos krijgt een vaste, instelbare buffer (standaard 1,5 s). Dat is lager dan bij
@@ -59,16 +60,20 @@ dan op *Apply update*. Je configuratie blijft staan in `/config`.
    10–20 seconden).
 3. Hoor je nog een verschil, stel dan per zone **Extra vertraging** bij, of kalibreer met je telefoon.
 
-### Kalibreren met je telefoon
+### Kalibreren met je telefoon (alle kamers, alle verdiepingen)
 
-1. Speel in Music Assistant de kalibratietrack af op de groep (Sonos-bridge + referentie). Voeg de URL toe als
-   radiozender of speel hem af als URL: `http://<unraid-ip>:8786/media/calibration-48000.wav`.
-2. Open op je telefoon `https://<unraid-ip>:8787/calibrate`. Accepteer de certificaatwaarschuwing: het certificaat is
-   zelf ondertekend, en dat is nodig voor microfoontoegang.
-3. Kies de zone, druk op **Kalibratie aanzetten** en dan op **Meten**. De Sonos tikt nu met een omgekeerde toon,
-   zodat de telefoon beide tikken uit elkaar houdt.
-4. Klik op **Correctie toepassen**. Je telefoon zelf telt niet mee: beide tikken gaan door dezelfde microfoon.
+1. Open op je telefoon `https://<unraid-ip>:8787/calibrate` en accepteer de certificaatwaarschuwing (zelf ondertekend,
+   nodig voor microfoontoegang). Druk op **Kalibratie starten**: alle Sonos-zones fluiten nu af en toe, elk op eigen
+   willekeurige momenten. Houd de pagina open en het scherm aan.
+2. **Referentiekamer**: speel in Music Assistant `http://<unraid-ip>:8786/media/calibration-48000.wav` af op een
+   groep met de Shield en de Sonos van die kamer, ga op je luisterplek staan en druk op **Meet hier**.
+3. **Rondlopen**: loop naar elke andere kamer (elke verdieping) en druk daar op **Meet hier**. De telefoon herkent
+   zelf welke Sonos het dichtstbij is.
+4. **Toepassen**: de bridge zet de *Sonos-correctie voor alle zones* zo dat de referentiekamer gelijk loopt met de
+   Shield, en per gemeten zone de *extra vertraging*. Meet daarna gerust een controlerondje.
 
+De vertraging van je telefoon zelf valt weg: die is bij elke meting dezelfde. Gaat het scherm uit of de app naar de
+achtergrond, meet dan eerst opnieuw in de referentiekamer (de kalibratietrack hoeft dan niet te spelen).
 Sta even ver van beide speakers, of precies op je luisterplek. Elke meter afstand is ongeveer 3 ms geluidslooptijd.
 
 ## Hoe het werkt

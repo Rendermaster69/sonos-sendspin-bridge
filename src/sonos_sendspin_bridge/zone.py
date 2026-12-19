@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import secrets
 import time
 from collections.abc import Callable
@@ -16,12 +17,21 @@ from aiohttp import web
 from aiosendspin.models.core import ServerCommandPayload, StreamStartMessage
 from aiosendspin.models.types import PlayerCommand
 
-from .audio import apply_gain, chirp_b, pcm_to_int16, test_tone, volume_to_gain, wav_stream_header
+from .audio import (
+    apply_gain,
+    chirp_b,
+    jittered_intervals,
+    pcm_to_int16,
+    test_tone,
+    volume_to_gain,
+    wav_stream_header,
+)
 from .buffer import ContentBuffer
 from .calibration import ChirpTracker
 from .config import ZoneConfig
 from .measure import PositionLock
 from .sendspin_link import LinkHandlers, SendspinLink
+from .session import CalibrationSession
 from .sonos import SonosDirectory, SonosSpeaker
 from .timing import ContentCursor, PlaybackModel
 
@@ -43,8 +53,10 @@ class Zone:
         server_url: str,
         listen_port: int,
         unpaired_access: bool,
+        sonos_offset_ms: Callable[[], float] | None = None,
     ) -> None:
         self.cfg = cfg
+        self._sonos_offset_ms = sonos_offset_ms or (lambda: 0.0)
         self.id = cfg.zone_id
         self.rate = cfg.sample_rate
         self.directory = directory
@@ -63,6 +75,13 @@ class Zone:
         self.last_activity = time.monotonic()
         self.calibration_until = 0.0
         self.last_error: str | None = None
+        self.cal: CalibrationSession | None = None
+        self._cal_next_us: float | None = None
+        self._cal_tail: np.ndarray | None = None
+        self._cal_rng = np.random.default_rng()
+        self._chirp = (chirp_b(self.rate) * 0.5 * 32767).astype(np.int16)
+        self._gap_open = False
+        # underruns: gaps in the middle of a stream (the end of a stream is not one).
         self.stats: dict[str, Any] = {"underruns": 0, "blocks": 0, "bytes": 0, "sonos_starts": 0}
         self._tone: np.ndarray | None = None
         self._tone_pos = 0
@@ -93,6 +112,11 @@ class Zone:
         )
 
     # -- helpers ----------------------------------------------------------------
+
+    @property
+    def total_delay_ms(self) -> float:
+        """Shared Sonos offset plus this zone's own fine-tuning."""
+        return float(self._sonos_offset_ms()) + self.cfg.extra_delay_ms
 
     @property
     def lead_time_ms(self) -> float:
@@ -135,7 +159,14 @@ class Zone:
         frames = pcm_to_int16(data, pcm.bit_depth, pcm.channels)
         self.buffer.add(server_ts_us, frames)
         if self.calibrating:
-            self.chirps.feed(round(self.buffer.ts_to_index(server_ts_us)), frames)
+            onsets = self.chirps.feed(round(self.buffer.ts_to_index(server_ts_us)), frames)
+            client = self.link.client
+            if onsets and self.cal is not None and client is not None and client.is_time_synchronized():
+                for onset in onsets:
+                    # When a perfectly compensated Sendspin player plays this chirp.
+                    server_ts = int(self.buffer.index_to_ts(onset))
+                    ideal = client.compute_play_time(server_ts) + client.output_delay_ms * 1000.0
+                    self.cal.log_reference(ideal)
         self._data_event.set()
 
     def _on_stream_start(self, message: StreamStartMessage) -> None:
@@ -143,6 +174,7 @@ class Zone:
             return
         self.buffer.clear()
         self.cursor.reset()
+        self._gap_open = False
         self.stream_active = True
         self.last_activity = time.monotonic()
         logger.info("[%s] stream start", self.id)
@@ -155,6 +187,7 @@ class Zone:
         self.stream_active = False
         self.buffer.clear()
         self.cursor.reset()
+        self._gap_open = False
         self.last_activity = time.monotonic()
         logger.info("[%s] stream end", self.id)
 
@@ -251,12 +284,18 @@ class Zone:
     def calibrating(self) -> bool:
         return time.monotonic() < self.calibration_until
 
-    def arm_calibration(self, seconds: float = 90.0) -> None:
+    def arm_calibration(self, session: CalibrationSession, seconds: float) -> None:
+        """Play chirp B on a random schedule (instead of the music) and log it in ``session``."""
         self.chirps.reset()
+        self.cal = session
+        self._cal_next_us = None
+        self._cal_tail = None
         self.calibration_until = time.monotonic() + seconds
 
     def disarm_calibration(self) -> None:
         self.calibration_until = 0.0
+        self.cal = None
+        self._cal_tail = None
 
     def play_test_tone(self, seconds: float = 3.0, freq: float = 440.0) -> None:
         self._tone = test_tone(self.rate, seconds, freq)
@@ -367,47 +406,70 @@ class Zone:
     async def _render_block(self, n: int, count: int, model: PlaybackModel) -> np.ndarray:
         client = self.link.client
         audible = model.audible_time_us(n)
+        if self.calibrating:
+            self.last_activity = time.monotonic()
+            self.cursor.reset()
+            return self._calibration_block(n, count, model)
         if not (self.stream_active and client is not None and client.is_time_synchronized()):
             self.cursor.reset()
             return self._mix_tone(np.zeros((count, 2), dtype=np.int16))
-        server_t = client.compute_server_time(int(audible - self.cfg.extra_delay_ms * 1000.0))
+        server_t = client.compute_server_time(int(audible - self.total_delay_ms * 1000.0))
         start = self.cursor.plan(self.buffer.ts_to_index(server_t))
         end = start + count
         # Data should already be here (we asked for lead time); if the stream has
         # begun but this block is not complete yet, wait while the Sonos still has
         # enough queued.
         deadline = audible - min(300_000.0, self.cfg.prefill_ms * 500.0)
+        missing = False
         while self.stream_active:
             first, last = self.buffer.start_index, self.buffer.end_index
             if first is None or last is None or end <= last or end <= first:
                 break
             remaining = (deadline - self.now_us()) / 1e6
             if remaining <= 0:
-                self.stats["underruns"] += 1
+                missing = True
                 break
             self._data_event.clear()
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._data_event.wait(), timeout=min(remaining, 0.05))
-        frames, _covered = self.buffer.read(start, count)
+        frames, covered = self.buffer.read(start, count)
+        # A gap only counts once audio continues after it: the end of a stream
+        # (nothing more coming until stream/end arrives) is not a dropout.
+        if missing:
+            self._gap_open = True
+        elif self._gap_open and covered == count:
+            self._gap_open = False
+            self.stats["underruns"] += 1
         self.cursor.advance(count)
         self.buffer.discard_before(start - self.rate)
-        if self.calibrating:
-            frames = self._calibration_frames(start, end)
-        elif self.cfg.volume_mode == "software":
+        if self.cfg.volume_mode == "software":
             frames = apply_gain(frames, volume_to_gain(self.link.volume, self.link.muted))
         return frames
 
-    def _calibration_frames(self, start: int, end: int) -> np.ndarray:
-        out = np.zeros((end - start, 2), dtype=np.int16)
-        b = (chirp_b(self.rate) * 0.5 * 32767).astype(np.int16)
-        for onset in self.chirps.onsets_in(start, end):
-            a = max(start, onset)
-            z = min(end, onset + len(b))
-            if z > a:
-                seg = b[a - onset : z - onset]
-                out[a - start : z - start, 0] = seg
-                out[a - start : z - start, 1] = seg
-        return out
+    def _calibration_block(self, n: int, count: int, model: PlaybackModel) -> np.ndarray:
+        """Silence with chirp B at random moments; each one is logged with its predicted time."""
+        out = np.zeros(count, dtype=np.int16)
+        if self._cal_tail is not None:
+            k = min(len(self._cal_tail), count)
+            out[:k] = self._cal_tail[:k]
+            self._cal_tail = self._cal_tail[k:] if k < len(self._cal_tail) else None
+        block_start, block_end = model.audible_time_us(n), model.audible_time_us(n + count)
+        if self._cal_next_us is None or self._cal_next_us < block_start - 2e6:
+            self._cal_next_us = block_start + float(self._cal_rng.uniform(0.2e6, 0.8e6))
+        while self._cal_next_us < block_end:
+            n_e = max(n, math.ceil(model.sample_at(self._cal_next_us)))
+            if n_e >= n + count:
+                break
+            k = min(len(self._chirp), n + count - n_e)
+            out[n_e - n : n_e - n + k] = self._chirp[:k]
+            self._cal_tail = self._chirp[k:] if k < len(self._chirp) else None
+            if self.cal is not None:
+                self.cal.log_emission(self.id, model.audible_time_us(n_e), model.measured)
+            self._cal_next_us += float(jittered_intervals(self._cal_rng, 1)[0]) * 1e6
+        frames = np.stack([out, out], axis=1)
+        if self.cfg.volume_mode == "software":
+            frames = apply_gain(frames, volume_to_gain(self.link.volume, self.link.muted))
+        return frames
 
     def _mix_tone(self, frames: np.ndarray) -> np.ndarray:
         if self._tone is None:
@@ -519,6 +581,7 @@ class Zone:
             "volume": self.link.volume,
             "muted": self.link.muted,
             "extra_delay_ms": self.cfg.extra_delay_ms,
+            "total_delay_ms": round(self.total_delay_ms, 1),
             "calibrating": self.calibrating,
             "cursor": {"jumps": self.cursor.jumps, "slips": self.cursor.slips},
             "stats": self.stats,

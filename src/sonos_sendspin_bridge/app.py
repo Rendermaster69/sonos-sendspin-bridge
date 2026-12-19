@@ -12,6 +12,7 @@ from aiohttp import web
 
 from . import __version__
 from .config import BridgeConfig, ZoneConfig, load_config, save_config
+from .session import CalibrationSession, ZoneInfo
 from .sonos import SonosDirectory
 from .tls import ssl_context
 from .zone import Zone
@@ -37,6 +38,7 @@ class Bridge:
         self._runners: list[web.AppRunner] = []
         self._zone_lock = asyncio.Lock()
         self.version = __version__
+        self.calibration: CalibrationSession | None = None
 
     # -- addresses -------------------------------------------------------------------
 
@@ -65,6 +67,7 @@ class Bridge:
             server_url=self.cfg.ma_sendspin_url,
             listen_port=self.listen_port_for(index, zc),
             unpaired_access=self.cfg.unpaired_access,
+            sonos_offset_ms=lambda: self.cfg.sonos_offset_ms,
         )
 
     async def start_zones(self) -> None:
@@ -99,6 +102,43 @@ class Bridge:
     def save(self) -> None:
         save_config(self.cfg, self.config_path)
 
+    # -- calibration -------------------------------------------------------------------
+
+    async def start_calibration(self, seconds: float = 1200.0) -> CalibrationSession:
+        """Every running zone plays its chirps; Sonos players that are idle get started."""
+        await self.stop_calibration()
+        session = CalibrationSession(list(self.zones), seconds)
+        self.calibration = session
+        for zone in self.zones.values():
+            zone.arm_calibration(session, seconds)
+        await asyncio.gather(
+            *(z.ensure_sonos_playing() for z in self.zones.values() if not z.session_writer_running),
+            return_exceptions=True,
+        )
+        return session
+
+    async def stop_calibration(self) -> None:
+        for zone in self.zones.values():
+            zone.disarm_calibration()
+        self.calibration = None
+
+    def extend_calibration(self, seconds: float = 600.0) -> None:
+        session = self.calibration
+        if session is None:
+            return
+        session.extend(seconds)
+        for zone in self.zones.values():
+            if zone.cal is session:
+                zone.calibration_until = max(zone.calibration_until, session.until)
+
+    def zone_infos(self) -> dict[str, ZoneInfo]:
+        out = {}
+        for zid, zone in self.zones.items():
+            client = zone.link.client
+            out[zid] = ZoneInfo(zid, zone.cfg.name, zone.cfg.extra_delay_ms,
+                                client.output_delay_ms if client is not None else 0.0)
+        return out
+
     # -- servers ---------------------------------------------------------------------
 
     async def start(self) -> None:
@@ -126,6 +166,7 @@ class Bridge:
         await self.start_zones()
 
     async def stop(self) -> None:
+        await self.stop_calibration()
         await self.stop_zones()
         for runner in self._runners:
             await runner.cleanup()

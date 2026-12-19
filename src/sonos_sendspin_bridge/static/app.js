@@ -57,6 +57,7 @@ const GLOBAL_FIELDS = [
   ["ui_password", "Wachtwoord web-UI (gebruiker: admin)", "password"],
   ["unpaired_access", "Music Assistant zonder koppelcode toelaten", "bool"],
   ["log_level", "Logniveau", ["DEBUG", "INFO", "WARNING", "ERROR"]],
+  ["sonos_offset_ms", "Sonos-correctie voor alle zones (ms, via kalibratie)", "number"],
 ];
 
 function field([key, label, type], value) {
@@ -118,6 +119,7 @@ function zoneCard(z) {
       <div class="stat"><div class="k">Sonos-startlatency</div><div class="v">${fmt(z.sonos_latency_ms, " ms")}</div></div>
       <div class="stat"><div class="k">Meetonzekerheid</div><div class="v">${fmt(z.lock && z.lock.uncertainty_ms, " ms")}</div></div>
       <div class="stat"><div class="k">Klokdrift</div><div class="v">${fmt(z.drift_ppm, " ppm")}</div></div>
+      <div class="stat"><div class="k">Totale vertraging</div><div class="v">${fmt(z.total_delay_ms, " ms")}</div></div>
       <div class="stat"><div class="k">MA output-delay</div><div class="v">${fmt(s.output_delay_ms, " ms")}</div></div>
       <div class="stat"><div class="k">Volume</div><div class="v">${z.muted ? "gedempt" : fmt(z.volume, "%")}</div></div>
       <div class="stat"><div class="k">Correcties</div><div class="v">${z.cursor.slips} slips · ${z.cursor.jumps} sprongen · ${z.stats.underruns} tekorten</div></div>
@@ -174,10 +176,9 @@ function render() {
     if (!seen.has(el.dataset.zone)) el.remove();
   });
   $("#cal-help").innerHTML = cal
-    ? `1. Speel in Music Assistant de kalibratietrack af op een groep met deze bridge en je Shield:
-       <code>http://${esc(status.ip)}:${status.http_port}/media/calibration-48000.wav</code>
-       (44.1 kHz: <code>…/calibration-44100.wav</code>).<br>
-       2. Open op je telefoon <a href="${cal}">${cal}</a> (accepteer de certificaatwaarschuwing), kies de zone en volg de stappen.`
+    ? `Open op je telefoon <a href="${cal}">${cal}</a> (accepteer de certificaatwaarschuwing) en volg de stappen:
+       starten, meten in de kamer met je Shield, daarna per kamer rondlopen en toepassen. Werkt over alle verdiepingen.
+       Kalibratietrack voor Music Assistant: <code>http://${esc(status.ip)}:${status.http_port}/media/calibration-48000.wav</code>.`
     : "Zet een HTTPS-poort aan om met je telefoon te kalibreren.";
 }
 

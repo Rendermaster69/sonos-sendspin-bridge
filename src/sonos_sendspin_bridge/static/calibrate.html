@@ -7,113 +7,63 @@
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-<header><h1>Kalibreren met je telefoon</h1></header>
+<header>
+  <h1>Kalibreren met je telefoon</h1>
+  <span class="meta" id="sync">Nog niet gestart</span>
+</header>
 <main>
   <section class="card">
-    <h2>1. Kies de zone</h2>
-    <select id="zone"></select>
+    <h2>1. Starten</h2>
+    <p class="help">Na het starten laat elke Sonos af en toe een kort fluitje horen, in plaats van muziek. Je telefoon
+      luistert mee en loopt gelijk met de klok van de bridge. Houd deze pagina open en het scherm aan tot je klaar bent:
+      dan valt de vertraging van je eigen telefoon overal tegen elkaar weg.</p>
+    <div class="row">
+      <button class="primary" id="start">Kalibratie starten</button>
+      <button id="restart" hidden>Opnieuw beginnen</button>
+    </div>
+    <div class="row"><span class="help">Microfoon</span><meter id="level" min="-80" max="0" low="-60" high="-12" optimum="-30" value="-80"></meter><span class="help" id="level-v"></span></div>
+    <div class="chips" id="zones"></div>
+    <p class="error" id="start-error"></p>
   </section>
+
   <section class="card">
-    <h2>2. Start de kalibratietrack</h2>
-    <p class="help">Maak in Music Assistant een groep met deze Sonos-zone en een referentiespeler (bijvoorbeeld je Shield)
-      en speel deze URL af: <code id="track"></code>. Je hoort elke seconde een tik op beide speakers.</p>
-    <button id="arm">Kalibratie aanzetten (90 s)</button>
-    <p class="help">Na het aanzetten tikt de Sonos met een omgekeerde toon, zodat de telefoon beide tikken uit elkaar houdt.</p>
+    <h2>2. Referentiekamer</h2>
+    <p class="help">Ga op je luisterplek staan in de kamer met je TV / Shield. Speel in Music Assistant deze
+      kalibratietrack af op een groep met de Shield en de Sonos van deze kamer (herhalen aanzetten mag):</p>
+    <p><code id="track"></code></p>
+    <p class="help">Zonder Shield-referentie worden alleen de Sonos-kamers onderling gelijkgezet.</p>
+    <div class="row">
+      <label class="help">Sonos in deze kamer <select id="ref-zone"></select></label>
+      <button class="primary" id="measure-ref" disabled>Meet hier (8 s)</button>
+    </div>
+    <div id="ref-result"></div>
   </section>
+
   <section class="card">
-    <h2>3. Meten</h2>
-    <p class="help">Ga ongeveer even ver van beide speakers staan (of precies op je luisterplek) en druk op Meten.
-      Dat duurt 8 seconden.</p>
-    <button class="primary" id="record">Meten</button>
-    <p id="state" class="help"></p>
-    <div id="result"></div>
-    <button id="apply" hidden>Correctie toepassen</button>
+    <h2>3. Rondlopen</h2>
+    <p class="help">Loop naar je luisterplek in een andere kamer, op welke verdieping ook, en druk op Meet hier.
+      De telefoon hoort zelf welke Sonos het dichtstbij is. Herhaal per kamer. Eindig gerust weer in de
+      referentiekamer als controle.</p>
+    <div class="row">
+      <label class="help">Sonos in deze kamer <select id="room-zone"></select></label>
+      <button class="primary" id="measure-room" disabled>Meet hier (6 s)</button>
+    </div>
+    <div id="room-result"></div>
+    <div id="history"></div>
+  </section>
+
+  <section class="card">
+    <h2>4. Toepassen</h2>
+    <div id="plan"><p class="help">Nog niets gemeten.</p></div>
+    <div class="row">
+      <button class="primary" id="apply" disabled>Toepassen</button>
+      <button id="stop">Kalibratie stoppen</button>
+    </div>
+    <p class="help">Na toepassen kun je meteen een controlerondje meten: de verschillen horen dan rond 0 ms te liggen.
+      "Kalibratie stoppen" zet de muziek weer terug.</p>
   </section>
 </main>
 <div id="toast"></div>
-<script>
-"use strict";
-const $ = (s) => document.querySelector(s);
-let lastRecording = null, lastRate = 48000;
-
-async function api(method, path, body) {
-  const res = await fetch(path, { method, headers: body ? { "Content-Type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined });
-  if (!res.ok) throw new Error(await res.text());
-  return res.json();
-}
-
-(async () => {
-  const st = await api("GET", "/api/status");
-  $("#zone").innerHTML = st.zones.filter((z) => z.sendspin).map((z) => `<option value="${z.id}">${z.name}</option>`).join("");
-  $("#track").textContent = `http://${st.ip}:${st.http_port}/media/calibration-48000.wav`;
-})();
-
-$("#arm").onclick = async () => {
-  await api("POST", `/api/zones/${$("#zone").value}/calibration/arm`);
-  $("#state").textContent = "Kalibratie staat aan. Speelt de track? Druk dan op Meten.";
-};
-
-async function record(seconds) {
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-  });
-  const ctx = new AudioContext();
-  lastRate = ctx.sampleRate;
-  const src = ctx.createMediaStreamSource(stream);
-  const proc = ctx.createScriptProcessor(4096, 1, 1);
-  const parts = [];
-  let total = 0;
-  const target = Math.round(seconds * ctx.sampleRate);
-  await new Promise((resolve) => {
-    proc.onaudioprocess = (e) => {
-      if (total >= target) return;
-      const data = new Float32Array(e.inputBuffer.getChannelData(0));
-      parts.push(data);
-      total += data.length;
-      if (total >= target) resolve();
-    };
-    src.connect(proc);
-    proc.connect(ctx.destination);
-  });
-  proc.disconnect(); src.disconnect();
-  stream.getTracks().forEach((t) => t.stop());
-  await ctx.close();
-  const out = new Float32Array(total);
-  let off = 0;
-  for (const p of parts) { out.set(p, off); off += p.length; }
-  return out;
-}
-
-async function analyze(apply) {
-  const res = await fetch(`/api/zones/${$("#zone").value}/calibration/analyze?rate=${lastRate}${apply ? "&apply=1" : ""}`, {
-    method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: lastRecording.buffer,
-  });
-  if (!res.ok) throw new Error(await res.text());
-  return res.json();
-}
-
-$("#record").onclick = async () => {
-  $("#apply").hidden = true;
-  $("#result").textContent = "";
-  try {
-    $("#state").textContent = "Opnemen…";
-    lastRecording = await record(8);
-    $("#state").textContent = "Analyseren…";
-    const r = await analyze(false);
-    $("#state").textContent = "";
-    $("#result").innerHTML = `<p><b>${r.message}</b></p><p class="help">${r.pairs} tik-paren · spreiding ${r.spread_ms ?? "–"} ms ·
-      referentie ${r.reference_chirps} · Sonos ${r.sonos_chirps}</p>`;
-    $("#apply").hidden = !r.ok;
-  } catch (e) {
-    $("#state").textContent = "Mislukt: " + e.message + (location.protocol !== "https:" ? " (open deze pagina via https)" : "");
-  }
-};
-
-$("#apply").onclick = async () => {
-  const r = await analyze(true);
-  $("#result").innerHTML += `<p>Toegepast: extra vertraging is nu <b>${r.applied_extra_delay_ms} ms</b>. Meet gerust nog een keer.</p>`;
-  $("#apply").hidden = true;
-};
-</script>
+<script src="/static/calibrate.js"></script>
 </body>
 </html>
