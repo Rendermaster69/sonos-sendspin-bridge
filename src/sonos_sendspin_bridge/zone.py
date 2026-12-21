@@ -19,19 +19,15 @@ from aiosendspin.models.types import PlayerCommand
 
 from .audio import (
     apply_gain,
-    chirp_b,
-    jittered_intervals,
     pcm_to_int16,
     test_tone,
     volume_to_gain,
     wav_stream_header,
 )
 from .buffer import ContentBuffer
-from .calibration import ChirpTracker
 from .config import ZoneConfig
 from .measure import PositionLock
 from .sendspin_link import LinkHandlers, SendspinLink
-from .session import CalibrationSession
 from .sonos import SonosDirectory, SonosSpeaker
 from .timing import ContentCursor, PlaybackModel
 
@@ -65,7 +61,6 @@ class Zone:
         self.cursor = ContentCursor(hard_threshold=int(self.rate * 0.025))
         self.lock = PositionLock()
         self.model: PlaybackModel | None = None
-        self.chirps = ChirpTracker(self.rate)
         self.speaker: SonosSpeaker | None = None
         self.stream_active = False
         self.session_id = 0
@@ -73,13 +68,9 @@ class Zone:
         self.session_started: float | None = None
         self.owned = False
         self.last_activity = time.monotonic()
-        self.calibration_until = 0.0
         self.last_error: str | None = None
-        self.cal: CalibrationSession | None = None
-        self._cal_next_us: float | None = None
-        self._cal_tail: np.ndarray | None = None
-        self._cal_rng = np.random.default_rng()
-        self._chirp = (chirp_b(self.rate) * 0.5 * 32767).astype(np.int16)
+        self.cal_muted = False
+        """Silenced by the calibration while another player is measured."""
         self._gap_open = False
         # underruns: gaps in the middle of a stream (the end of a stream is not one).
         self.stats: dict[str, Any] = {"underruns": 0, "blocks": 0, "bytes": 0, "sonos_starts": 0}
@@ -158,15 +149,6 @@ class Zone:
             logger.warning("[%s] server sent %d Hz, expected %d Hz", self.id, pcm.sample_rate, self.rate)
         frames = pcm_to_int16(data, pcm.bit_depth, pcm.channels)
         self.buffer.add(server_ts_us, frames)
-        if self.calibrating:
-            onsets = self.chirps.feed(round(self.buffer.ts_to_index(server_ts_us)), frames)
-            client = self.link.client
-            if onsets and self.cal is not None and client is not None and client.is_time_synchronized():
-                for onset in onsets:
-                    # When a perfectly compensated Sendspin player plays this chirp.
-                    server_ts = int(self.buffer.index_to_ts(onset))
-                    ideal = client.compute_play_time(server_ts) + client.output_delay_ms * 1000.0
-                    self.cal.log_reference(ideal)
         self._data_event.set()
 
     def _on_stream_start(self, message: StreamStartMessage) -> None:
@@ -280,22 +262,9 @@ class Zone:
     def session_writer_running(self) -> bool:
         return self.model is not None
 
-    @property
-    def calibrating(self) -> bool:
-        return time.monotonic() < self.calibration_until
-
-    def arm_calibration(self, session: CalibrationSession, seconds: float) -> None:
-        """Play chirp B on a random schedule (instead of the music) and log it in ``session``."""
-        self.chirps.reset()
-        self.cal = session
-        self._cal_next_us = None
-        self._cal_tail = None
-        self.calibration_until = time.monotonic() + seconds
-
-    def disarm_calibration(self) -> None:
-        self.calibration_until = 0.0
-        self.cal = None
-        self._cal_tail = None
+    def set_calibration_mute(self, muted: bool) -> None:
+        """Silence this zone (timing keeps running) while another player is measured."""
+        self.cal_muted = muted
 
     def play_test_tone(self, seconds: float = 3.0, freq: float = 440.0) -> None:
         self._tone = test_tone(self.rate, seconds, freq)
@@ -406,10 +375,6 @@ class Zone:
     async def _render_block(self, n: int, count: int, model: PlaybackModel) -> np.ndarray:
         client = self.link.client
         audible = model.audible_time_us(n)
-        if self.calibrating:
-            self.last_activity = time.monotonic()
-            self.cursor.reset()
-            return self._calibration_block(n, count, model)
         if not (self.stream_active and client is not None and client.is_time_synchronized()):
             self.cursor.reset()
             return self._mix_tone(np.zeros((count, 2), dtype=np.int16))
@@ -442,31 +407,8 @@ class Zone:
             self.stats["underruns"] += 1
         self.cursor.advance(count)
         self.buffer.discard_before(start - self.rate)
-        if self.cfg.volume_mode == "software":
-            frames = apply_gain(frames, volume_to_gain(self.link.volume, self.link.muted))
-        return frames
-
-    def _calibration_block(self, n: int, count: int, model: PlaybackModel) -> np.ndarray:
-        """Silence with chirp B at random moments; each one is logged with its predicted time."""
-        out = np.zeros(count, dtype=np.int16)
-        if self._cal_tail is not None:
-            k = min(len(self._cal_tail), count)
-            out[:k] = self._cal_tail[:k]
-            self._cal_tail = self._cal_tail[k:] if k < len(self._cal_tail) else None
-        block_start, block_end = model.audible_time_us(n), model.audible_time_us(n + count)
-        if self._cal_next_us is None or self._cal_next_us < block_start - 2e6:
-            self._cal_next_us = block_start + float(self._cal_rng.uniform(0.2e6, 0.8e6))
-        while self._cal_next_us < block_end:
-            n_e = max(n, math.ceil(model.sample_at(self._cal_next_us)))
-            if n_e >= n + count:
-                break
-            k = min(len(self._chirp), n + count - n_e)
-            out[n_e - n : n_e - n + k] = self._chirp[:k]
-            self._cal_tail = self._chirp[k:] if k < len(self._chirp) else None
-            if self.cal is not None:
-                self.cal.log_emission(self.id, model.audible_time_us(n_e), model.measured)
-            self._cal_next_us += float(jittered_intervals(self._cal_rng, 1)[0]) * 1e6
-        frames = np.stack([out, out], axis=1)
+        if self.cal_muted:
+            return np.zeros_like(frames)
         if self.cfg.volume_mode == "software":
             frames = apply_gain(frames, volume_to_gain(self.link.volume, self.link.muted))
         return frames
@@ -582,7 +524,7 @@ class Zone:
             "muted": self.link.muted,
             "extra_delay_ms": self.cfg.extra_delay_ms,
             "total_delay_ms": round(self.total_delay_ms, 1),
-            "calibrating": self.calibrating,
+            "calibration_muted": self.cal_muted,
             "cursor": {"jumps": self.cursor.jumps, "slips": self.cursor.slips},
             "stats": self.stats,
             "error": self.last_error,

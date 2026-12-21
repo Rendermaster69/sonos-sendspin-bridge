@@ -9,58 +9,52 @@
 <body>
 <header>
   <h1>Kalibreren met je telefoon</h1>
-  <span class="meta" id="sync">Nog niet gestart</span>
+  <span class="meta" id="state">Nog niet gestart</span>
 </header>
 <main>
-  <section class="card">
-    <h2>1. Starten</h2>
-    <p class="help">Na het starten laat elke Sonos af en toe een kort fluitje horen, in plaats van muziek. Je telefoon
-      luistert mee en loopt gelijk met de klok van de bridge. Houd deze pagina open en het scherm aan tot je klaar bent:
-      dan valt de vertraging van je eigen telefoon overal tegen elkaar weg.</p>
+  <section class="card" id="setup">
+    <h2>1. Spelers kiezen</h2>
+    <p class="help">Kies de spelers die samen in sync moeten spelen, en welke de maat aangeeft (de referentie,
+      meestal je TV / Shield). De bridge start zelf de kalibratie op die groep: alle spelers tikken tegelijk, en
+      tijdens een meting zet de bridge alle andere spelers even stil.</p>
+    <div id="players"><p class="help">Spelers zoeken…</p></div>
+    <p class="error" id="ha-error"></p>
     <div class="row">
-      <button class="primary" id="start">Kalibratie starten</button>
-      <button id="restart" hidden>Opnieuw beginnen</button>
+      <label class="check"><input type="checkbox" id="autoplay" checked> Kalibratie automatisch afspelen via Home Assistant</label>
     </div>
-    <div class="row"><span class="help">Microfoon</span><meter id="level" min="-80" max="0" low="-60" high="-12" optimum="-30" value="-80"></meter><span class="help" id="level-v"></span></div>
-    <div class="chips" id="zones"></div>
+    <div class="row">
+      <button class="primary" id="start">Microfoon aan en starten</button>
+      <button id="reload">Spelers opnieuw zoeken</button>
+    </div>
+    <p class="help" id="manual" hidden>Zelf afspelen: speel in Music Assistant <code id="track"></code> af op een groep
+      met deze spelers.</p>
     <p class="error" id="start-error"></p>
   </section>
 
-  <section class="card">
-    <h2>2. Referentiekamer</h2>
-    <p class="help">Ga op je luisterplek staan in de kamer met je TV / Shield. Speel in Music Assistant deze
-      kalibratietrack af op een groep met de Shield en de Sonos van deze kamer (herhalen aanzetten mag):</p>
-    <p><code id="track"></code></p>
-    <p class="help">Zonder Shield-referentie worden alleen de Sonos-kamers onderling gelijkgezet.</p>
-    <div class="row">
-      <label class="help">Sonos in deze kamer <select id="ref-zone"></select></label>
-      <button class="primary" id="measure-ref" disabled>Meet hier (8 s)</button>
-    </div>
-    <div id="ref-result"></div>
+  <section class="card" id="measure">
+    <h2>2. Meten</h2>
+    <p class="help">Houd deze pagina open en het scherm aan: je telefoon neemt de hele ronde door op. Zo valt de
+      vertraging van je telefoon weg en hoeft er geen klok gelijkgezet te worden.</p>
+    <ol class="help">
+      <li>Meet de <b>referentie</b> op je luisterplek.</li>
+      <li>Loop naar elke andere kamer (elke verdieping) en meet daar de speler van die kamer, op je luisterplek.</li>
+      <li>Ga terug naar <b>dezelfde plek</b> als stap 1 en meet de referentie nog een keer. Dan rekent de bridge
+        ook de kleine klokafwijking van je telefoon exact weg.</li>
+    </ol>
+    <div class="row"><span class="help">Microfoon</span><meter id="level" min="-80" max="0" low="-60" high="-12" optimum="-30" value="-80"></meter><span class="help" id="level-v"></span></div>
+    <p class="error" id="rec-warning"></p>
+    <div id="rows"><p class="help">Start eerst bij stap 1.</p></div>
   </section>
 
   <section class="card">
-    <h2>3. Rondlopen</h2>
-    <p class="help">Loop naar je luisterplek in een andere kamer, op welke verdieping ook, en druk op Meet hier.
-      De telefoon hoort zelf welke Sonos het dichtstbij is. Herhaal per kamer. Eindig gerust weer in de
-      referentiekamer als controle.</p>
-    <div class="row">
-      <label class="help">Sonos in deze kamer <select id="room-zone"></select></label>
-      <button class="primary" id="measure-room" disabled>Meet hier (6 s)</button>
-    </div>
-    <div id="room-result"></div>
-    <div id="history"></div>
-  </section>
-
-  <section class="card">
-    <h2>4. Toepassen</h2>
+    <h2>3. Toepassen</h2>
     <div id="plan"><p class="help">Nog niets gemeten.</p></div>
     <div class="row">
       <button class="primary" id="apply" disabled>Toepassen</button>
       <button id="stop">Kalibratie stoppen</button>
     </div>
-    <p class="help">Na toepassen kun je meteen een controlerondje meten: de verschillen horen dan rond 0 ms te liggen.
-      "Kalibratie stoppen" zet de muziek weer terug.</p>
+    <p class="help">Na toepassen kun je meteen een controlerondje meten: de verschillen horen dan rond 0 ms te
+      liggen. "Kalibratie stoppen" zet alle spelers weer aan en stopt de kalibratietrack.</p>
   </section>
 </main>
 <div id="toast"></div>

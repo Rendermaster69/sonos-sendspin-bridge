@@ -16,9 +16,10 @@ Draait als één Docker-container (gemaakt voor Unraid), zonder extra hardware.
 - **Automatisch meten, zonder microfoon**: de bridge leest de afspeelpositie van de Sonos rond elke secondetik en
   berekent daaruit de latency en de klokdrift. Die wordt per sample gecorrigeerd (één sample overslaan of herhalen,
   dus geen resampling).
-- **Rondloop-kalibratie met je telefoon, over alle verdiepingen**: elke Sonos fluit op eigen willekeurige momenten,
-  je telefoon loopt gelijk met de klok van de bridge en meet per kamer. De Woonkamer-meting koppelt alles aan de
-  Shield; de bridge zet daarna een gedeelde Sonos-correctie plus een fijnafstemming per zone.
+- **Rondloop-kalibratie met je telefoon, over alle spelers en verdiepingen**: de bridge start via Home Assistant
+  een kalibratietrack op de groep en zet bij elke meting de andere spelers stil. Je telefoon neemt de hele ronde als
+  één opname op, dus zijn eigen vertraging en klok vallen weg. De Sonos-zones worden daarna automatisch gelijkgezet
+  met de referentie (bijv. de Shield).
 - **Extra vertraging per zone**: een schuif van −1000 tot +1000 ms (via de API tot ±5000 ms) om op gehoor bij te
   stellen.
 - **Lage vertraging**: de Sonos krijgt een vaste, instelbare buffer (standaard 1,5 s). Dat is lager dan bij
@@ -60,21 +61,27 @@ dan op *Apply update*. Je configuratie blijft staan in `/config`.
    10–20 seconden).
 3. Hoor je nog een verschil, stel dan per zone **Extra vertraging** bij, of kalibreer met je telefoon.
 
-### Kalibreren met je telefoon (alle kamers, alle verdiepingen)
+### Kalibreren met je telefoon (alle spelers, alle verdiepingen)
 
-1. Open op je telefoon `https://<unraid-ip>:8787/calibrate` en accepteer de certificaatwaarschuwing (zelf ondertekend,
-   nodig voor microfoontoegang). Druk op **Kalibratie starten**: alle Sonos-zones fluiten nu af en toe, elk op eigen
-   willekeurige momenten. Houd de pagina open en het scherm aan.
-2. **Referentiekamer**: speel in Music Assistant `http://<unraid-ip>:8786/media/calibration-48000.wav` af op een
-   groep met de Shield en de Sonos van die kamer, ga op je luisterplek staan en druk op **Meet hier**.
-3. **Rondlopen**: loop naar elke andere kamer (elke verdieping) en druk daar op **Meet hier**. De telefoon herkent
-   zelf welke Sonos het dichtstbij is.
-4. **Toepassen**: de bridge zet de *Sonos-correctie voor alle zones* zo dat de referentiekamer gelijk loopt met de
-   Shield, en per gemeten zone de *extra vertraging*. Meet daarna gerust een controlerondje.
+1. Vul `HA_URL` en `HA_TOKEN` in (Home Assistant met de Music Assistant-integratie): dan vindt de bridge alle
+   spelers en start hij de kalibratie zelf. Zonder Home Assistant speel je
+   `http://<unraid-ip>:8786/media/calibration-48000.wav` zelf af in Music Assistant op een groep.
+2. Open op je telefoon `https://<unraid-ip>:8787/calibrate` en accepteer de certificaatwaarschuwing (zelf
+   ondertekend, nodig voor microfoontoegang). Kies de spelers die samen spelen en een referentie (bijvoorbeeld de
+   Shield), en druk op **Microfoon aan en starten**. De bridge zet de spelers in een Music Assistant-groep en speelt
+   een track van 25 minuten met tikken op onregelmatige momenten.
+3. Meet de **referentie** op je luisterplek, loop dan naar elke kamer (elke verdieping) en meet daar de speler van
+   die kamer. Tijdens een meting zet de bridge alle andere spelers even stil (Sonos-zones zelf, andere spelers via
+   Home Assistant). Sluit af met de referentie op **dezelfde plek** als in het begin.
+4. **Toepassen** zet bij elke Sonos-zone de vertraging zo dat hij op je luisterplek gelijk loopt met de referentie.
+   Voor andere spelers toont de pagina hoeveel ze afwijken; die stel je zelf bij in Music Assistant.
 
-De vertraging van je telefoon zelf valt weg: die is bij elke meting dezelfde. Gaat het scherm uit of de app naar de
-achtergrond, meet dan eerst opnieuw in de referentiekamer (de kalibratietrack hoeft dan niet te spelen).
-Sta even ver van beide speakers, of precies op je luisterplek. Elke meter afstand is ongeveer 3 ms geluidslooptijd.
+Hoe het werkt: je telefoon neemt de hele ronde als één opname op. Omdat de tikken nooit regelmatig zijn, weet de
+bridge bij elke meting precies welk stuk van de track je hoorde. Door die stukken te vergelijken valt de vertraging
+van je telefoon weg en is geen klokafstemming over wifi nodig. De twee referentiemetingen rekenen ook de kleine
+klokafwijking van je telefoon weg. Houd het scherm aan; gaat de opname toch onderbroken, meet dan eerst de
+referentie opnieuw.
+
 
 ## Hoe het werkt
 

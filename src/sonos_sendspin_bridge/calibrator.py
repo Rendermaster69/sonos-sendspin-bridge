@@ -1,0 +1,236 @@
+"""Runs a calibration walk: start the track on a group, solo one player at a time, apply.
+
+Players come from Home Assistant (every media player it knows; only Music
+Assistant players can play in sync) plus the bridge's own zones. The bridge
+silences its zones itself, other players through Home Assistant.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+from typing import TYPE_CHECKING, Any
+
+from .homeassistant import FEATURE_VOLUME_MUTE, FEATURE_VOLUME_SET, HomeAssistant, HomeAssistantError
+from .session import CalibrationRun, PlayerInfo
+
+if TYPE_CHECKING:
+    from .app import Bridge
+
+logger = logging.getLogger(__name__)
+
+ZONE_PREFIX = "zone:"
+
+
+def _norm(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", name.lower()).strip()
+
+
+class Calibrator:
+    def __init__(self, bridge: Bridge) -> None:
+        self.bridge = bridge
+        self.run: CalibrationRun | None = None
+        self.ha_players: list[dict[str, Any]] = []
+        self.ha_error: str | None = None
+        self._saved: dict[str, dict[str, Any]] = {}
+        self._muted: set[str] = set()
+        self._started_on: str | None = None
+        self._joined: list[str] = []
+        self._lock = asyncio.Lock()
+
+    @property
+    def ha(self) -> HomeAssistant:
+        return HomeAssistant(self.bridge.cfg.ha_url, self.bridge.cfg.ha_token)
+
+    def track_url(self, rate: int = 48000) -> str:
+        return f"http://{self.bridge.ip}:{self.bridge.cfg.http_port}/media/calibration-{rate}.wav"
+
+    def _zone_for(self, name: str) -> str | None:
+        n = _norm(name)
+        for zid, zone in self.bridge.zones.items():
+            zn = _norm(zone.cfg.name)
+            if n == zn or n == _norm(zid) or (zn and zn in n):
+                return zid
+        return None
+
+    async def players(self) -> list[dict[str, Any]]:
+        """Everything we can find: HA media players and the bridge's zones."""
+        self.ha_error = None
+        found: list[dict[str, Any]] = []
+        if self.ha.configured:
+            try:
+                self.ha_players = await self.ha.media_players()
+            except HomeAssistantError as err:
+                self.ha_error = str(err)
+                self.ha_players = []
+        else:
+            self.ha_players = []
+            self.ha_error = "Home Assistant is niet ingesteld: alleen de Sonos-zones van de bridge zijn beschikbaar."
+        zones_seen = set()
+        for p in self.ha_players:
+            zid = self._zone_for(p["name"]) if p["music_assistant"] else None
+            if zid:
+                zones_seen.add(zid)
+            found.append({"id": p["entity_id"], "name": p["name"], "state": p["state"],
+                          "music_assistant": p["music_assistant"], "zone_id": zid, "via": "ha"})
+        for zid, zone in self.bridge.zones.items():
+            if zid not in zones_seen:
+                found.append({"id": ZONE_PREFIX + zid, "name": zone.cfg.name, "state": None,
+                              "music_assistant": True, "zone_id": zid, "via": "bridge"})
+        return found
+
+    def _info(self, p: dict[str, Any]) -> PlayerInfo:
+        zid = p.get("zone_id")
+        total = self.bridge.zones[zid].total_delay_ms if zid in self.bridge.zones else None
+        return PlayerInfo(p["id"], p["name"], zid, total)
+
+    # -- start / stop --------------------------------------------------------------------
+
+    async def start(self, player_ids: list[str], reference: str, autoplay: bool = True) -> dict[str, Any]:
+        async with self._lock:
+            await self._stop_locked()
+            known = {p["id"]: p for p in await self.players()}
+            missing = [p for p in player_ids if p not in known]
+            if missing:
+                raise ValueError(f"Onbekende speler(s): {', '.join(missing)}")
+            if reference not in player_ids:
+                player_ids = [reference, *player_ids]
+            infos = {pid: self._info(known[pid]) for pid in player_ids}
+            self.run = CalibrationRun(infos, reference)
+            note = None
+            if autoplay:
+                note = await self._autoplay(reference, [p for p in player_ids if p != reference], known)
+            # Sonos zones in the group: make sure the Sonos is pulling our stream.
+            zones = [self.bridge.zones[i.zone_id] for i in infos.values() if i.zone_id in self.bridge.zones]
+            await asyncio.gather(*(z.ensure_sonos_playing() for z in zones), return_exceptions=True)
+            return {"note": note}
+
+    async def _autoplay(self, leader: str, others: list[str], known: dict[str, dict[str, Any]]) -> str | None:
+        if not self.ha.configured:
+            return "Start de kalibratietrack zelf in Music Assistant op een groep met deze spelers."
+        if leader.startswith(ZONE_PREFIX):
+            return ("Deze referentie staat niet in Home Assistant; start de kalibratietrack zelf in Music Assistant "
+                    "op de groep.")
+        joinable = [p for p in others if not p.startswith(ZONE_PREFIX) and known[p]["music_assistant"]]
+        try:
+            if joinable:
+                current = next((p["group_members"] for p in self.ha_players if p["entity_id"] == leader), [])
+                self._joined = [p for p in joinable if p not in current]
+                await self.ha.call("media_player", "join", {"entity_id": leader, "group_members": joinable})
+            await self.ha.call("media_player", "play_media", {
+                "entity_id": leader, "media_content_id": self.track_url(), "media_content_type": "music",
+                "enqueue": "replace"})
+            self._started_on = leader
+        except HomeAssistantError as err:
+            logger.warning("Calibration autoplay failed: %s", err)
+            return f"Automatisch afspelen lukte niet ({err}). Start de kalibratietrack zelf in Music Assistant."
+        not_in_ha = [p for p in others if p.startswith(ZONE_PREFIX)]
+        if not_in_ha:
+            names = ", ".join(known[p]["name"] for p in not_in_ha)
+            return f"Niet gevonden in Home Assistant, zet ze zelf in de groep: {names}."
+        return None
+
+    async def stop(self) -> None:
+        async with self._lock:
+            await self._stop_locked()
+
+    async def _stop_locked(self) -> None:
+        if self.run is None:
+            return
+        await self._apply_solo(None)
+        if self._started_on and self.ha.configured:
+            try:
+                await self.ha.call("media_player", "media_stop", {"entity_id": self._started_on})
+                for p in self._joined:
+                    await self.ha.call("media_player", "unjoin", {"entity_id": p})
+            except HomeAssistantError as err:
+                logger.warning("Calibration stop: %s", err)
+        self._started_on, self._joined = None, []
+        self.run = None
+
+    # -- solo ----------------------------------------------------------------------------
+
+    async def solo(self, player: str | None) -> float:
+        """Only ``player`` stays audible. Returns how long to wait (ms) before recording."""
+        async with self._lock:
+            if self.run is None:
+                raise ValueError("Er loopt geen kalibratie.")
+            if player is not None and player not in self.run.players:
+                raise ValueError(f"Onbekende speler: {player}")
+            return await self._apply_solo(player)
+
+    async def _apply_solo(self, player: str | None) -> float:
+        run = self.run
+        assert run is not None
+        settle = 1500.0
+        for pid, info in run.players.items():
+            mute = player is not None and pid != player
+            if info.zone_id in self.bridge.zones:
+                zone = self.bridge.zones[info.zone_id]
+                if zone.cal_muted != mute:
+                    zone.set_calibration_mute(mute)
+                    # Our silence reaches the Sonos after its buffer has played out.
+                    settle = max(settle, zone.lead_time_ms + 1500.0)
+            elif not pid.startswith(ZONE_PREFIX) and self.ha.configured:
+                try:
+                    if await self._ha_mute(pid, mute):
+                        settle = max(settle, 2500.0)
+                except HomeAssistantError as err:
+                    logger.warning("Calibration: could not (un)mute %s: %s", pid, err)
+        run.solo = player
+        return settle
+
+    async def _ha_mute(self, entity: str, mute: bool) -> bool:
+        if mute == (entity in self._muted):
+            return False
+        if mute:
+            st = await self.ha.state(entity)
+            attrs = st.get("attributes", {})
+            self._saved[entity] = {"muted": attrs.get("is_volume_muted"), "volume": attrs.get("volume_level"),
+                                   "features": int(attrs.get("supported_features") or 0)}
+        saved = self._saved.get(entity, {})
+        features = saved.get("features", 0)
+        if features & FEATURE_VOLUME_MUTE:
+            await self.ha.call("media_player", "volume_mute",
+                               {"entity_id": entity, "is_volume_muted": mute or bool(saved.get("muted"))})
+        elif features & FEATURE_VOLUME_SET and saved.get("volume") is not None:
+            await self.ha.call("media_player", "volume_set",
+                               {"entity_id": entity, "volume_level": 0.0 if mute else saved["volume"]})
+        else:
+            raise HomeAssistantError("speler kan niet gedempt worden")
+        if mute:
+            self._muted.add(entity)
+        else:
+            self._muted.discard(entity)
+        return True
+
+    # -- apply -----------------------------------------------------------------------------
+
+    def apply(self) -> dict[str, Any]:
+        if self.run is None:
+            raise ValueError("Er loopt geen kalibratie.")
+        plan = self.run.plan()
+        if not plan.ok:
+            raise ValueError(plan.message)
+        changed = {}
+        for pid, entry in plan.players.items():
+            info = self.run.players[pid]
+            if "new_total_ms" in entry and info.zone_id in self.bridge.zones:
+                zone = self.bridge.zones[info.zone_id]
+                extra = entry["new_total_ms"] - self.bridge.cfg.sonos_offset_ms
+                zone.set_extra_delay(extra)
+                changed[info.zone_id] = round(zone.cfg.extra_delay_ms, 2)
+                info.total_delay_ms = zone.total_delay_ms
+        self.bridge.save()
+        # Old measurements describe the old delays: start fresh for a check round.
+        self.run.segments.clear()
+        return {"changed": changed, "plan": plan.as_dict()}
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "ha_configured": self.ha.configured,
+            "ha_error": self.ha_error,
+            "track": self.track_url(),
+            "run": self.run.as_dict() if self.run else None,
+        }

@@ -1,23 +1,19 @@
 "use strict";
 // Walk-around calibration on a phone.
 //
-// The phone records continuously. For every measurement it tells the bridge at which
-// bridge-clock time the first sample was recorded (t0) and how many bridge µs one
-// sample lasts (upf). Two mappings make that possible:
-//   audio frame -> performance.now()  (AudioContext.getOutputTimestamp)
-//   performance.now() -> bridge clock (pings over a WebSocket, fastest round trips)
-// Both have an unknown constant offset (the phone's own latency). It is the same for
-// every measurement of one "epoch", so it cancels when the bridge compares rooms.
+// The phone records one continuous recording. Every measurement uploads a piece of it
+// plus where that piece starts (in recording seconds, from the audio sample counter).
+// The bridge solos one player at a time and finds where in the calibration track the
+// chirps were heard; comparing those places across players needs no clock sync, and
+// the phone's own latency is the same everywhere, so it cancels.
 
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const st = {
-  ctx: null, stream: null, node: null, fs: 48000, mode: null,
+  ctx: null, stream: null, fs: 48000, mode: null,
   chunks: [], lastFrame: 0,
-  ts: [], tsFallback: false,
-  sync: [], ws: null,
-  epoch: null, epochReason: null,
-  status: null, busy: false, wake: null, started: false,
+  recording: null, base: null,
+  players: [], status: null, busy: false, wake: null, started: false, results: {},
 };
 
 function toast(msg) {
@@ -25,7 +21,7 @@ function toast(msg) {
   t.textContent = msg;
   t.classList.add("show");
   clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => t.classList.remove("show"), 3000);
+  toast.timer = setTimeout(() => t.classList.remove("show"), 3500);
 }
 
 async function api(method, path, body, raw) {
@@ -38,116 +34,57 @@ async function api(method, path, body, raw) {
     opts.body = JSON.stringify(body);
   }
   const res = await fetch(path, opts);
-  if (!res.ok) throw new Error((await res.text()) || res.statusText);
-  return res.json();
+  const text = await res.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch { /* not json */ }
+  if (!res.ok) throw new Error((data && data.error) || text || res.statusText);
+  return data;
 }
 
 const newId = () => Math.random().toString(36).slice(2, 8);
-function newEpoch(reason) {
-  if (!st.started) return;
-  st.epoch = newId();
-  st.epochReason = reason;
-  $("#room-result").innerHTML = `<p class="error">Je telefoon was even weg (${esc(reason)}). Meet eerst opnieuw in de
-    referentiekamer; de kalibratietrack hoeft daarvoor niet te spelen.</p>`;
-}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const ms = (v) => (v === null || v === undefined ? "–" : `${v > 0 ? "+" : ""}${Number(v).toFixed(1)} ms`);
 
-// ---- math ------------------------------------------------------------------------------
-
-function fit(points) {
-  const n = points.length;
-  if (n < 2) return null;
-  let mx = 0, my = 0;
-  for (const [x, y] of points) { mx += x; my += y; }
-  mx /= n; my /= n;
-  let sxx = 0, sxy = 0;
-  for (const [x, y] of points) { sxx += (x - mx) ** 2; sxy += (x - mx) * (y - my); }
-  const b = sxx > 0 ? sxy / sxx : 0;
-  return { a: my - b * mx, b };
-}
-const quantile = (arr, q) => {
-  const s = [...arr].sort((a, b) => a - b);
-  return s[Math.min(s.length - 1, Math.max(0, Math.floor(q * (s.length - 1))))];
-};
-
-// performance.now() (ms) -> bridge clock (µs): bridge = perf * 1000 + off(perf)
-function clockModel() {
-  if (st.sync.length < 10) return null;
-  const limit = quantile(st.sync.map((s) => s.rtt), 0.2) + 1.0;
-  const good = st.sync.filter((s) => s.rtt <= limit);
-  const span = good[good.length - 1].mid - good[0].mid;
-  if (good.length >= 12 && span > 20000) {
-    const f = fit(good.map((s) => [s.mid, s.off]));
-    return { off: (p) => f.a + f.b * p, slope: f.b, err: limit / 2 };
-  }
-  const med = quantile(good.map((s) => s.off), 0.5);
-  return { off: () => med, slope: 0, err: limit / 2 };
-}
-
-// audio-context time (s) -> performance.now() (ms)
-function audioModel() {
-  if (!st.ctx) return null;
-  const now = st.ctx.currentTime;
-  const pts = st.ts.filter(([c]) => c > now - 30);
-  if (pts.length < 5) return null;
-  let f = fit(pts);
-  const res = pts.map(([c, p]) => p - (f.a + f.b * c));
-  const mid = quantile(res, 0.5);
-  const keep = pts.filter((_, i) => Math.abs(res[i] - mid) < 3);
-  if (keep.length >= 5) f = fit(keep);
-  let shift = 0;
-  if (st.tsFallback) {
-    // currentTime moves in steps: use the lower edge, which is stable.
-    shift = quantile(pts.map(([c, p]) => p - (f.a + f.b * c)), 0.05);
-  }
-  return { at: (c) => f.a + shift + f.b * c, slope: f.b };
-}
-
-// ---- clock sync ------------------------------------------------------------------------
-
-function startClockSync() {
-  const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const ws = new WebSocket(`${proto}//${location.host}/api/calibration/clock`);
-  st.ws = ws;
-  let timer = null;
-  ws.onopen = () => {
-    timer = setInterval(() => ws.readyState === 1 && ws.send(JSON.stringify({ c: performance.now() })), 200);
-  };
-  ws.onmessage = (e) => {
-    const t2 = performance.now();
-    const m = JSON.parse(e.data);
-    const rtt = t2 - m.c;
-    if (!(rtt >= 0 && rtt < 1000)) return;
-    const mid = (m.c + t2) / 2;
-    st.sync.push({ mid, rtt, off: m.s - mid * 1000 });
-    if (st.sync.length > 1500) st.sync.shift();
-  };
-  ws.onclose = () => {
-    clearInterval(timer);
-    if (st.ws === ws) setTimeout(startClockSync, 1000);
-  };
-}
-
-// ---- audio -----------------------------------------------------------------------------
+// ---- recording ---------------------------------------------------------------------------
 
 function addChunk(frame, data) {
   st.chunks.push({ frame, data });
   st.lastFrame = Math.max(st.lastFrame, frame + data.length);
-  const keepFrom = st.lastFrame - st.fs * 30;
+  const keepFrom = st.lastFrame - st.fs * 40;
   while (st.chunks.length && st.chunks[0].frame + st.chunks[0].data.length < keepFrom) st.chunks.shift();
 }
 
-function sampleTimestamp() {
-  const ctx = st.ctx;
-  if (!ctx || ctx.state !== "running") return;
-  const ts = ctx.getOutputTimestamp ? ctx.getOutputTimestamp() : null;
-  if (ts && ts.contextTime > 0 && ts.performanceTime > 0) {
-    st.ts.push([ts.contextTime, ts.performanceTime]);
-    st.tsFallback = false;
-  } else {
-    st.ts.push([ctx.currentTime, performance.now()]);
-    st.tsFallback = true;
+function extract(startFrame, count) {
+  const out = new Float32Array(count);
+  let filled = 0;
+  for (const { frame, data } of st.chunks) {
+    const lo = Math.max(frame, startFrame);
+    const hi = Math.min(frame + data.length, startFrame + count);
+    if (hi > lo) {
+      out.set(data.subarray(lo - frame, hi - frame), lo - startFrame);
+      filled += hi - lo;
+    }
   }
-  if (st.ts.length > 900) st.ts.shift();
+  return { samples: out, missing: count - filled };
+}
+
+// The recording timeline is the audio sample counter. If it stops while real time goes on
+// (screen off, app in the background), older measurements no longer line up.
+function checkContinuity() {
+  if (!st.ctx || !st.started) return;
+  const d = st.lastFrame / st.fs - performance.now() / 1000;
+  if (st.base === null) {
+    st.base = d;
+    return;
+  }
+  if (Math.abs(d - st.base) > 0.25) {
+    st.recording = newId();
+    st.base = d;
+    $("#rec-warning").textContent = "De opname is onderbroken (scherm uit of andere app). Meet de referentie opnieuw " +
+      "voordat je verder gaat.";
+  } else {
+    st.base = 0.98 * st.base + 0.02 * d; // follows slow clock drift
+  }
 }
 
 async function startAudio() {
@@ -167,47 +104,29 @@ async function startAudio() {
     node.port.onmessage = (e) => addChunk(e.data.frame, e.data.data);
     src.connect(node);
     node.connect(sink);
-    st.node = node;
     st.mode = "worklet";
-  } catch (err) {
+  } catch {
     const size = 4096;
     const proc = ctx.createScriptProcessor(size, 1, 1);
     proc.onaudioprocess = (e) =>
       addChunk(Math.round(e.playbackTime * ctx.sampleRate) - size, new Float32Array(e.inputBuffer.getChannelData(0)));
     src.connect(proc);
     proc.connect(sink);
-    st.node = proc;
     st.mode = "script";
   }
   await ctx.resume();
-  ctx.onstatechange = () => ctx.state !== "running" && newEpoch("audio onderbroken");
-  st.stream.getAudioTracks().forEach((t) => (t.onended = () => newEpoch("microfoon gestopt")));
-  setInterval(sampleTimestamp, 100);
+  setInterval(checkContinuity, 500);
   setInterval(showLevel, 250);
 }
 
 function showLevel() {
   const n = Math.round(st.fs * 0.25);
-  const rec = extract(st.lastFrame - n, n);
+  const { samples } = extract(st.lastFrame - n, n);
   let sum = 0;
-  for (const v of rec.samples) sum += v * v;
+  for (const v of samples) sum += v * v;
   const db = 10 * Math.log10(sum / n + 1e-12);
   $("#level").value = Math.max(-80, db);
   $("#level-v").textContent = `${db.toFixed(0)} dBFS`;
-}
-
-function extract(startFrame, count) {
-  const out = new Float32Array(count);
-  let filled = 0;
-  for (const { frame, data } of st.chunks) {
-    const lo = Math.max(frame, startFrame);
-    const hi = Math.min(frame + data.length, startFrame + count);
-    if (hi > lo) {
-      out.set(data.subarray(lo - frame, hi - frame), lo - startFrame);
-      filled += hi - lo;
-    }
-  }
-  return { samples: out, missing: count - filled };
 }
 
 async function requestWakeLock() {
@@ -218,223 +137,204 @@ async function requestWakeLock() {
   }
 }
 
-// ---- measuring -------------------------------------------------------------------------
+// ---- measuring ---------------------------------------------------------------------------
 
-function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
-}
-
-async function measure(kind, seconds, zone) {
-  const clock = clockModel();
-  if (!clock) throw new Error("De klok is nog niet gelijkgezet; wacht een paar seconden.");
-  const startFrame = st.lastFrame;
-  const count = Math.round(seconds * st.fs);
-  const btn = kind === "reference" ? $("#measure-ref") : $("#measure-room");
+async function measure(player, btn) {
   const label = btn.textContent;
-  for (let left = seconds; st.lastFrame < startFrame + count; ) {
-    btn.textContent = `Luisteren… ${Math.max(0, Math.ceil(left))}`;
-    await sleep(250);
-    left -= 0.25;
-    if (left < -3) throw new Error("De microfoon levert geen geluid.");
-  }
-  btn.textContent = "Analyseren…";
   try {
+    btn.textContent = "Andere spelers stil…";
+    const solo = await api("POST", "/api/calibration/solo", { player });
+    for (let left = solo.settle_ms; left > 0; left -= 250) {
+      btn.textContent = `Even wachten… ${Math.ceil(left / 1000)}`;
+      await sleep(250);
+    }
+    const seconds = 7;
+    const startFrame = st.lastFrame;
+    const recording = st.recording;
+    const count = Math.round(seconds * st.fs);
+    for (let t = 0; st.lastFrame < startFrame + count; t += 0.25) {
+      btn.textContent = `Luisteren… ${Math.max(0, Math.ceil(seconds - t))}`;
+      await sleep(250);
+      if (t > seconds + 3) throw new Error("De microfoon levert geen geluid.");
+    }
+    if (recording !== st.recording) throw new Error("De opname werd onderbroken; meet opnieuw.");
+    btn.textContent = "Analyseren…";
     const rec = extract(startFrame, count);
     if (rec.missing > count * 0.01) throw new Error("Opname had gaten; probeer opnieuw.");
-    const audio = audioModel();
-    const clk = clockModel();
-    if (!audio || !clk) throw new Error("Audio- of klokgegevens ontbreken.");
-    const perf0 = audio.at(startFrame / st.fs);
-    const t0 = perf0 * 1000 + clk.off(perf0);
-    const upf = ((1000 + clk.slope) * audio.slope) / st.fs;
-    const q = new URLSearchParams({ kind, rate: st.fs, t0: t0.toFixed(1), upf: upf.toFixed(6), epoch: st.epoch });
-    if (zone) q.set("zone", zone);
-    return await api("POST", `/api/calibration/measure?${q}`, null, rec.samples.buffer);
+    const q = new URLSearchParams({ player, recording, rate: st.fs, start: (startFrame / st.fs).toFixed(6) });
+    return await api("POST", `/api/calibration/segment?${q}`, null, rec.samples.buffer);
   } finally {
     btn.textContent = label;
   }
 }
 
-// ---- rendering -------------------------------------------------------------------------
+// ---- rendering ---------------------------------------------------------------------------
 
-const zoneName = (id) => (st.status?.zones.find((z) => z.id === id) || { name: id }).name;
-const ms = (v) => (v === null || v === undefined ? "–" : `${v > 0 ? "+" : ""}${v.toFixed(1)} ms`);
-
-function describe(m) {
-  const ref = m.results.reference;
-  const z = m.zone ? m.results[m.zone] : null;
-  const parts = [];
-  if (!z) {
-    parts.push(`<p class="error">Geen Sonos duidelijk gehoord. Zet het volume hoger of ga dichter bij de speaker staan.</p>`);
-  } else {
-    parts.push(`<p><b>${esc(zoneName(m.zone))}</b> gehoord: ${z.matched}/${z.expected} fluitjes,
-      ${z.level_db?.toFixed(0)} dB boven de ruis, spreiding ${z.spread_ms?.toFixed(1)} ms.</p>`);
-    if (!z.locked) {
-      parts.push(`<p class="error">Van deze Sonos is de afspeelpositie nog niet gemeten. Wacht tot hij bovenaan
-        "gemeten" toont en meet dan opnieuw; anders geldt de correctie maar tot de volgende herstart.</p>`);
-    }
+function renderPlayers() {
+  const box = $("#players");
+  if (!st.players.length) {
+    box.innerHTML = `<p class="help">Geen spelers gevonden.</p>`;
+    return;
   }
-  if (m.kind === "reference") {
-    if (ref && ref.ok && z) {
-      const d = z.offset_ms - ref.offset_ms;
-      parts.push(`<p>De Sonos klinkt nu <b>${Math.abs(d).toFixed(1)} ms ${d > 0 ? "later" : "eerder"}</b> dan de
-        referentiespeler (${ref.matched} tikken gehoord).</p>`);
-    } else {
-      parts.push(`<p class="help">Geen tikken van de referentiespeler gehoord. Speelt de kalibratietrack in Music
-        Assistant op de groep met de Shield? Zonder referentie worden alleen de Sonos-kamers gelijkgezet.</p>`);
-    }
-  }
-  const others = Object.values(m.results).filter((r) => r.ok && r.source !== m.zone && r.source !== "reference");
-  if (others.length) {
-    parts.push(`<p class="help">Ook zacht gehoord: ${others.map((r) => esc(zoneName(r.source))).join(", ")}.</p>`);
-  }
-  return parts.join("");
+  const firstRef = (st.players.find((p) => p.music_assistant && !p.zone_id) || st.players[0]).id;
+  box.innerHTML = `<div style="overflow-x:auto"><table class="plan"><thead><tr><th>Mee</th><th>Referentie</th><th>Speler</th><th></th></tr></thead><tbody>${
+    st.players.map((p) => {
+      const can = p.music_assistant;
+      const note = p.zone_id ? "Sonos via bridge (wordt gecorrigeerd)" : can ? "Music Assistant" : "niet via Music Assistant: speelt niet in sync";
+      return `<tr><td><input type="checkbox" data-player="${esc(p.id)}" ${can ? "" : "disabled"} ${can && (p.zone_id || p.id === firstRef) ? "checked" : ""}></td>
+        <td><input type="radio" name="ref" value="${esc(p.id)}" ${can ? "" : "disabled"} ${p.id === firstRef ? "checked" : ""}></td>
+        <td>${esc(p.name)}</td><td class="help">${esc(note)}</td></tr>`;
+    }).join("")}</tbody></table></div>`;
 }
 
-function renderStatus() {
+function describe(seg) {
+  if (!seg) return "";
+  return `<span class="${seg.ok ? "" : "error"}">${esc(seg.message)}</span>`;
+}
+
+function renderRun() {
   const s = st.status;
-  if (!s) return;
-  $("#track").textContent = s.track["48000"];
-  $("#zones").innerHTML = s.zones
-    .map((z) => {
-      const cls = !z.sonos_streaming ? "bad" : z.measured ? "ok" : z.lock_unavailable ? "bad" : "warn";
-      const txt = !z.sonos_streaming ? "speelt niet" : z.measured ? "gemeten" : z.lock_unavailable ? "positie niet leesbaar" : "meten…";
-      return `<span class="chip ${cls}">${esc(z.name)}: ${txt}</span>`;
-    })
-    .join("");
-  for (const sel of ["#ref-zone", "#room-zone"]) {
-    const el = $(sel);
-    const cur = el.value;
-    el.innerHTML = `<option value="">Automatisch (luidste)</option>` +
-      s.zones.map((z) => `<option value="${esc(z.id)}">${esc(z.name)}</option>`).join("");
-    el.value = cur;
-  }
-  const running = st.started && s.active;
-  $("#measure-ref").disabled = !running || st.busy;
-  $("#measure-room").disabled = !running || st.busy;
-  $("#restart").hidden = !s.active;
-  $("#start").textContent = s.active && !st.started ? "Verder met deze kalibratie" : "Kalibratie starten";
-  $("#start").hidden = st.started && s.active;
-
-  const ms_ = s.session ? s.session.measurements : [];
-  $("#history").innerHTML = ms_.length
-    ? `<p class="help">Metingen: ${ms_.map((m) => `${m.kind === "reference" ? "referentie" : "kamer"} ${esc(zoneName(m.zone) || "?")}
-        <button data-forget="${m.id}" title="Vergeet deze meting">×</button>`).join(" · ")}</p>`
-    : "";
-
-  const plan = s.plan;
-  if (!plan || !s.session) {
-    $("#plan").innerHTML = `<p class="help">${s.active ? "Nog niets gemeten." : "Er loopt geen kalibratie."}</p>`;
+  const run = s && s.run;
+  $("#track").textContent = s ? s.track : "";
+  $("#state").textContent = !run ? "Geen kalibratie actief"
+    : `Kalibratie loopt${run.solo ? ` · alleen ${run.players[run.solo]?.name || ""} hoorbaar` : ""}` +
+      (st.started ? ` · opname ${st.mode === "worklet" ? "nauwkeurig" : "eenvoudig"}` : " · microfoon nog uit");
+  if (!run) {
+    $("#rows").innerHTML = `<p class="help">Start eerst bij stap 1.</p>`;
+    $("#plan").innerHTML = `<p class="help">Nog niets gemeten.</p>`;
     $("#apply").disabled = true;
     return;
   }
+  const order = [run.reference, ...Object.keys(run.players).filter((p) => p !== run.reference)];
+  $("#rows").innerHTML = `<div style="overflow-x:auto"><table class="plan"><tbody>${order.map((pid) => {
+    const p = run.players[pid];
+    const segs = run.segments.filter((x) => x.player === pid);
+    const last = segs[segs.length - 1];
+    return `<tr><td><b>${esc(p.name)}</b>${pid === run.reference ? " (referentie)" : ""}<br>${describe(last)}
+        ${segs.length ? `<span class="help"> · ${segs.length}× gemeten</span> <button data-forget="${last.id}" title="Laatste meting vergeten">×</button>` : ""}</td>
+      <td><button class="primary" data-measure="${esc(pid)}" ${st.busy || !st.started ? "disabled" : ""}>Meet hier</button></td></tr>`;
+  }).join("")}</tbody></table></div>`;
+
+  const plan = run.plan;
   if (!plan.ok) {
     $("#plan").innerHTML = `<p class="help">${esc(plan.message)}</p>`;
     $("#apply").disabled = true;
     return;
   }
-  const rows = Object.entries(plan.zones)
-    .map(([, z]) => `<tr><td>${esc(z.name)}</td><td>${ms(z.current_total_ms)}</td><td>${ms(z.new_total_ms)}</td>
-      <td>${ms(z.change_ms)}</td><td>${esc(z.status)}${z.locked === false ? " (positie niet gemeten)" : ""}</td></tr>`)
-    .join("");
-  $("#plan").innerHTML = `<p>${esc(plan.message)} Referentie: <b>${esc(zoneName(plan.reference_zone))}</b>
-      ${plan.mode === "player" ? "gelijk met de referentiespeler" : "(alleen Sonos onderling)"}.</p>
-    <div style="overflow-x:auto"><table class="plan"><thead><tr><th>Zone</th><th>Nu</th><th>Wordt</th><th>Verschil</th><th>Status</th></tr></thead>
+  const rows = order.map((pid) => {
+    const e = plan.players[pid];
+    const change = e.new_total_ms !== undefined ? ms(e.new_total_ms - e.current_total_ms) : "–";
+    return `<tr><td>${esc(e.name)}</td><td>${e.measured || e.reference ? ms(e.offset_ms) : "–"}</td>
+      <td>${e.new_total_ms !== undefined ? `${ms(e.current_total_ms)} → ${ms(e.new_total_ms)}` : "–"}</td><td>${change}</td><td>${esc(e.status)}</td></tr>`;
+  }).join("");
+  $("#plan").innerHTML = `<p>${esc(plan.message)}</p>
+    ${plan.warnings.map((w) => `<p class="error">${esc(w)}</p>`).join("")}
+    <div style="overflow-x:auto"><table class="plan"><thead><tr><th>Speler</th><th>Te laat</th><th>Vertraging</th><th>Verschil</th><th>Status</th></tr></thead>
     <tbody>${rows}</tbody></table></div>
-    <p class="help">Totale vertraging = Sonos-correctie voor alle zones (${ms(plan.sonos_offset_ms)}) + eigen fijnafstemming per zone.</p>`;
-  $("#apply").disabled = false;
+    <p class="help">"Te laat" = hoeveel later dan de referentie je deze speler hoort, op je luisterplek.
+      ${plan.drift_ppm !== null ? `Klokafwijking telefoon: ${plan.drift_ppm} ppm.` : ""}</p>`;
+  $("#apply").disabled = !Object.values(plan.players).some((e) => e.new_total_ms !== undefined);
 }
 
 async function refresh() {
   try {
     st.status = await api("GET", "/api/calibration");
-    renderStatus();
+    renderRun();
   } catch (e) {
-    $("#sync").textContent = "Geen verbinding met de bridge: " + e.message;
-  }
-  const clock = clockModel();
-  if (st.started) {
-    $("#sync").textContent = clock
-      ? `Klok gelijk (±${clock.err.toFixed(1)} ms) · audio: ${st.mode === "worklet" ? "nauwkeurig" : "eenvoudig"}${st.tsFallback ? ", tijdstempels geschat" : ""}`
-      : "Klok gelijkzetten…";
+    $("#state").textContent = "Geen verbinding met de bridge: " + e.message;
   }
 }
 
-// ---- actions ---------------------------------------------------------------------------
-
-async function begin(fresh) {
-  $("#start-error").textContent = "";
+async function loadPlayers() {
+  $("#players").innerHTML = `<p class="help">Spelers zoeken…</p>`;
   try {
+    const out = await api("GET", "/api/calibration/players");
+    st.players = out.players;
+    $("#ha-error").textContent = out.ha_error || "";
+    if (out.ha_error) $("#autoplay").checked = false;
+    renderPlayers();
+  } catch (e) {
+    $("#ha-error").textContent = "Spelers ophalen mislukt: " + e.message;
+  }
+}
+
+// ---- actions -----------------------------------------------------------------------------
+
+async function begin() {
+  $("#start-error").textContent = "";
+  const players = [...document.querySelectorAll("input[data-player]:checked")].map((i) => i.dataset.player);
+  const reference = document.querySelector("input[name=ref]:checked")?.value;
+  try {
+    if (!reference) throw new Error("Kies een referentie.");
     if (!st.started) {
       if (!window.isSecureContext) throw new Error("Open deze pagina via https (de microfoon werkt alleen dan).");
       await startAudio();
-      startClockSync();
       await requestWakeLock();
       st.started = true;
-      st.epoch = newId();
+      st.recording = newId();
     }
-    if (fresh || !st.status || !st.status.active) {
-      st.status = await api("POST", "/api/calibration/start", { seconds: 1800 });
-    }
-    renderStatus();
-    toast("Gestart. De Sonos-kamers fluiten nu af en toe.");
+    const out = await api("POST", "/api/calibration/start", { players, reference, autoplay: $("#autoplay").checked });
+    st.status = out.status;
+    $("#manual").hidden = $("#autoplay").checked && !out.note;
+    if (out.note) $("#start-error").textContent = out.note;
+    $("#rec-warning").textContent = "";
+    renderRun();
+    toast("Gestart. Meet nu de referentie op je luisterplek.");
+    $("#measure").scrollIntoView({ behavior: "smooth" });
   } catch (e) {
     $("#start-error").textContent = "Starten mislukt: " + e.message;
   }
 }
 
-async function runMeasurement(kind) {
-  if (st.busy) return;
-  st.busy = true;
-  renderStatus();
-  const target = kind === "reference" ? $("#ref-result") : $("#room-result");
-  try {
-    const zone = (kind === "reference" ? $("#ref-zone") : $("#room-zone")).value;
-    const out = await measure(kind, kind === "reference" ? 8 : 6, zone);
-    st.status = out.status;
-    target.innerHTML = describe(out.measurement);
-  } catch (e) {
-    target.innerHTML = `<p class="error">Meten mislukt: ${esc(e.message)}</p>`;
-  } finally {
-    st.busy = false;
-    renderStatus();
-  }
-}
-
-$("#start").onclick = () => begin(false);
-$("#restart").onclick = () => confirm("Alle metingen van deze kalibratie vergeten en opnieuw beginnen?") && begin(true);
-$("#measure-ref").onclick = () => runMeasurement("reference");
-$("#measure-room").onclick = () => runMeasurement("room");
+$("#start").onclick = begin;
+$("#reload").onclick = loadPlayers;
 $("#apply").onclick = async () => {
   try {
     const out = await api("POST", "/api/calibration/apply");
     st.status = out.status;
-    renderStatus();
-    $("#ref-result").innerHTML = $("#room-result").innerHTML = "";
-    toast("Toegepast. Meet gerust een controlerondje.");
+    renderRun();
+    toast("Toegepast. Meet gerust een controlerondje (begin weer bij de referentie).");
   } catch (e) {
     toast("Toepassen mislukt: " + e.message);
   }
 };
 $("#stop").onclick = async () => {
   st.status = await api("POST", "/api/calibration/stop");
-  renderStatus();
-  toast("Kalibratie gestopt; de muziek gaat weer naar de Sonos.");
+  renderRun();
+  toast("Kalibratie gestopt; alle spelers staan weer aan.");
 };
 document.addEventListener("click", async (ev) => {
-  const b = ev.target.closest("button[data-forget]");
-  if (!b) return;
-  st.status = await api("DELETE", `/api/calibration/measurements/${b.dataset.forget}`);
-  renderStatus();
+  const m = ev.target.closest("button[data-measure]");
+  if (m && !st.busy) {
+    const pid = m.dataset.measure;
+    st.busy = true;
+    renderRun();
+    try {
+      const btn = document.querySelector(`button[data-measure="${CSS.escape(pid)}"]`) || m;
+      const out = await measure(pid, btn);
+      st.status = out.status;
+      toast(out.segment.message);
+    } catch (e) {
+      toast("Meten mislukt: " + e.message);
+    } finally {
+      st.busy = false;
+      renderRun();
+    }
+    return;
+  }
+  const f = ev.target.closest("button[data-forget]");
+  if (f) {
+    st.status = await api("DELETE", `/api/calibration/segments/${f.dataset.forget}`);
+    renderRun();
+  }
 });
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && st.started) {
     requestWakeLock();
     if (st.ctx && st.ctx.state !== "running") st.ctx.resume();
-  } else if (document.visibilityState === "hidden" && st.started) {
-    newEpoch("scherm uit of andere app");
   }
 });
 
+loadPlayers();
 refresh();
-setInterval(refresh, 2000);
+setInterval(() => !st.busy && refresh(), 2000);

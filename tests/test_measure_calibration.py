@@ -8,14 +8,8 @@ import random
 import numpy as np
 import pytest
 
-from sonos_sendspin_bridge.audio import (
-    calibration_onsets_s,
-    calibration_track,
-    chirp_a,
-    chirp_b,
-    jittered_intervals,
-)
-from sonos_sendspin_bridge.calibration import ChirpTracker, Schedule, analyze_measurement
+from sonos_sendspin_bridge.audio import calibration_onsets_s, calibration_pcm, chirp_a
+from sonos_sendspin_bridge.calibration import analyze_segment
 from sonos_sendspin_bridge.measure import PositionLock
 
 
@@ -68,107 +62,65 @@ RATE = 48000
 T0 = 50e6
 
 
-def schedule(seed: int, start_us: float = T0 - 2e6, end_us: float = T0 + 9e6) -> np.ndarray:
+RATE = 48000
+
+
+def record(track_start: float, offset_ms: float, start_s: float, seconds: float = 7.0, *, drift: float = 0.0,
+           seed: int = 1, gain: float = 0.2, echo: float = 0.6, echo_ms: float = 6.0, noise: float = 0.01,
+           echo_first: bool = False) -> np.ndarray:
+    """Phone recording of one player alone: chirp at track second o is heard at
+    recording second track_start + offset + o * (1 + drift)."""
     rng = np.random.default_rng(seed)
-    times = [start_us + rng.uniform(0, 1e6)]
-    while times[-1] < end_us:
-        times.append(times[-1] + float(jittered_intervals(rng, 1)[0]) * 1e6)
-    return np.array(times)
+    n = round(seconds * RATE)
+    out = rng.normal(0, noise, n)
+    tpl = chirp_a(RATE)
+    for o in calibration_onsets_s():
+        t = track_start + offset_ms / 1000 + o * (1 + drift) - start_s
+        if not -0.1 < t < seconds:
+            continue
+        for delay, g in ((0.0, gain), (echo_ms / 1000, gain * echo)):
+            pos = (t + delay) * RATE
+            i = math.floor(pos)
+            frac = pos - i
+            # Fractional delay by linear interpolation of the template.
+            shifted = np.interp(np.arange(len(tpl)) - frac, np.arange(len(tpl)), tpl, left=0, right=0) * g
+            lo, hi = max(0, i), min(n, i + len(tpl))
+            if hi > lo:
+                out[lo:hi] += shifted[lo - i : hi - i]
+    return out
 
 
-def recording(
-    sources: list[tuple[str, np.ndarray, float, float]],
-    *,
-    seconds: float = 7.0,
-    latency_ms: float = 120.0,
-    upf: float = 1e6 / RATE * (1 + 25e-6),
-    noise: float = 0.01,
-    echoes: tuple[tuple[float, float], ...] = ((0.0, 1.0), (6.5, 0.6), (17.0, 0.35)),
-    seed: int = 0,
-) -> np.ndarray:
-    """A phone recording: each source = (kind, predicted times, true error ms, amplitude)."""
-    rng = np.random.default_rng(seed)
-    sig = rng.normal(0, noise, int(seconds * RATE))
-    for kind, times, err_ms, amp in sources:
-        tpl = chirp_a(RATE) if kind == "A" else chirp_b(RATE)
-        for t in times:
-            i = round((t + (err_ms + latency_ms) * 1000 - T0) / upf)
-            for d_ms, gain in echoes:
-                j = i + round(d_ms * RATE / 1000)
-                lo, hi = max(0, j), min(len(sig), j + len(tpl))
-                if hi > lo:
-                    sig[lo:hi] += tpl[lo - j : hi - j] * amp * gain
-    return sig.astype(np.float32)
-
-
-def sched(kind: str, times: np.ndarray) -> Schedule:
-    return Schedule.of(kind, [(float(t), True) for t in times])
-
-
-@pytest.mark.parametrize("latency", [-40.0, 0.0, 120.0, 650.0])
-def test_offset_found_with_reflections_and_unknown_latency(latency: float) -> None:
-    times = schedule(1)
-    sig = recording([("B", times, 23.0, 0.3)], latency_ms=latency)
-    upf = 1e6 / RATE * (1 + 25e-6)
-    res = analyze_measurement(sig, RATE, T0, upf, {"woon": sched("B", times)})["woon"]
-    assert res.ok, res
-    assert res.offset_ms == pytest.approx(23.0 + latency, abs=0.2)
-    assert res.matched >= 5 and res.locked
-
-
-def test_reference_and_sonos_in_one_recording() -> None:
-    ref, woon = schedule(2), schedule(3)
-    sig = recording([("A", ref, 61.0, 0.3), ("B", woon, 18.5, 0.25)])
-    upf = 1e6 / RATE * (1 + 25e-6)
-    out = analyze_measurement(sig, RATE, T0, upf, {"reference": sched("A", ref), "woon": sched("B", woon)})
-    assert out["reference"].ok and out["woon"].ok
-    assert out["reference"].offset_ms - out["woon"].offset_ms == pytest.approx(61.0 - 18.5, abs=0.2)
-
-
-def test_zones_told_apart_by_schedule() -> None:
-    near, far, silent = schedule(4), schedule(5), schedule(6)
-    sig = recording([("B", near, 12.0, 0.4), ("B", far, -30.0, 0.08)])
-    upf = 1e6 / RATE * (1 + 25e-6)
-    out = analyze_measurement(
-        sig, RATE, T0, upf, {"near": sched("B", near), "far": sched("B", far), "silent": sched("B", silent)}
-    )
-    assert out["near"].ok and out["near"].offset_ms == pytest.approx(132.0, abs=0.2)
-    assert out["far"].ok and out["far"].offset_ms == pytest.approx(90.0, abs=0.3)
-    assert out["near"].level_db > out["far"].level_db + 8
-    assert not out["silent"].ok
+@pytest.mark.parametrize("start_s", [3.0, 95.5, 640.25])
+def test_segment_finds_its_place_in_the_track(start_s: float) -> None:
+    rec = record(track_start=1.234, offset_ms=0.0, start_s=start_s)
+    res = analyze_segment(rec, RATE, start_s)
+    assert res.ok, res.message
+    assert len(res.arrivals) >= 0.9 * res.expected
+    err = (res.arrivals - res.onsets) - 1.234
+    assert np.abs(err).max() < 0.05e-3, err
 
 
 def test_direct_sound_wins_over_a_louder_reflection() -> None:
-    times = schedule(7)
-    sig = recording([("B", times, 5.0, 0.3)], echoes=((0.0, 0.6), (3.0, 1.0)))
-    upf = 1e6 / RATE * (1 + 25e-6)
-    res = analyze_measurement(sig, RATE, T0, upf, {"z": sched("B", times)})["z"]
-    assert res.ok and res.offset_ms == pytest.approx(125.0, abs=0.2)
+    rec = record(2.0, 0.0, 30.0, echo=1.4, echo_ms=4.0)
+    res = analyze_segment(rec, RATE, 30.0)
+    assert res.ok, res.message
+    assert np.abs((res.arrivals - res.onsets) - 2.0).max() < 0.1e-3
 
 
-def test_unlocked_sonos_is_flagged() -> None:
-    times = schedule(8)
-    sig = recording([("B", times, 0.0, 0.3)])
-    upf = 1e6 / RATE * (1 + 25e-6)
-    entries = [(float(t), i % 2 == 0) for i, t in enumerate(times)]
-    res = analyze_measurement(sig, RATE, T0, upf, {"z": Schedule.of("B", entries)})["z"]
-    assert res.ok and not res.locked
+def test_silence_and_noise_are_rejected() -> None:
+    rng = np.random.default_rng(3)
+    res = analyze_segment(rng.normal(0, 0.05, RATE * 7), RATE, 10.0)
+    assert not res.ok
 
 
-def test_chirp_tracker_finds_onsets_across_chunks() -> None:
-    rate = 44100
-    track = calibration_track(rate, seconds=12)
-    tracker = ChirpTracker(rate)
-    base = 1_000_000
-    found: list[int] = []
-    for i in range(0, len(track), 882):  # 20 ms chunks
-        found += tracker.feed(base + i, track[i : i + 882])
-    expected = [base + round(t * rate) for t in calibration_onsets_s(12)]
-    assert len(found) == len(expected) >= 8
-    for f, e in zip(found, expected, strict=True):
-        assert abs(f - e) <= 2
-
-
-def test_calibration_track_is_not_periodic() -> None:
+def test_track_chunks_match_the_whole_track() -> None:
+    whole = calibration_pcm(RATE, 0, RATE * 20)
+    part = calibration_pcm(RATE, 123_457, 50_000)
+    assert np.array_equal(part, whole[123_457 : 173_457])
     gaps = np.diff(calibration_onsets_s())
-    assert gaps.min() >= 0.7 and gaps.max() <= 1.3 and gaps.std() > 0.1
+    assert len(calibration_onsets_s()) > 1000 and gaps.min() >= 0.7 and gaps.max() <= 1.3
+    # Any 4 consecutive gaps identify their place: no other window comes within 8 ms.
+    win = np.lib.stride_tricks.sliding_window_view(gaps, 4)
+    dist = np.abs(win[:, None, :] - win[None, :, :]).max(axis=2)
+    np.fill_diagonal(dist, 1.0)
+    assert dist.min() > 0.008

@@ -7,12 +7,11 @@ import socket
 import ssl
 from pathlib import Path
 
-import numpy as np
 from aiohttp import ClientSession
 
 from sonos_sendspin_bridge.app import Bridge
-from sonos_sendspin_bridge.audio import chirp_a, chirp_b
-from sonos_sendspin_bridge.web import CLOCK
+from aiohttp import web
+from test_measure_calibration import RATE, record
 
 AUTH = {"Authorization": "Basic " + base64.b64encode(b"admin:geheim").decode()}
 
@@ -59,49 +58,87 @@ async def test_web_api(tmp_path: Path) -> None:
                 assert r.status == 200
             assert bridge.zones[zone_id].cfg.max_volume == 60  # applied without restart
 
-            # Walk-around calibration: start, clock sync, one reference measurement, apply.
-            async with s.post(base + "/api/calibration/start", json={"seconds": 300}) as r:
-                st = await r.json()
-                assert r.status == 200 and st["active"] and st["zones"][0]["id"] == zone_id
-            async with s.ws_connect(base + "/api/calibration/clock") as ws:
-                await ws.send_json({"c": 1.5})
-                msg = await ws.receive_json()
-                assert msg["c"] == 1.5 and abs(msg["s"] - CLOCK.now_us()) < 1e6
+            # Walk-around calibration with a fake Home Assistant.
+            ha_calls: list[tuple[str, dict]] = []
+            states = [
+                {"entity_id": "media_player.shield", "state": "idle",
+                 "attributes": {"friendly_name": "Shield", "mass_player_type": "player", "supported_features": 12,
+                                "is_volume_muted": False, "volume_level": 0.4}},
+                {"entity_id": "media_player.test_zone", "state": "idle",
+                 "attributes": {"friendly_name": "Test zone", "mass_player_type": "player", "supported_features": 12}},
+                {"entity_id": "media_player.tv", "state": "off", "attributes": {"friendly_name": "TV"}},
+                {"entity_id": "light.x", "state": "on", "attributes": {}},
+            ]
 
-            session = bridge.calibration
-            assert session is not None
-            rate, t0, upf = 48000, CLOCK.now_us() + 5e6, 1e6 / 48000
-            rng = np.random.default_rng(1)
-            ref_times = t0 - 1.5e6 + np.cumsum(rng.uniform(0.7e6, 1.3e6, 10))
-            sonos_times = t0 - 1.2e6 + np.cumsum(rng.uniform(0.7e6, 1.3e6, 10))
-            for t in ref_times:
-                session.log_reference(float(t))
-            for t in sonos_times:
-                session.log_emission(zone_id, float(t), True)
-            sig = rng.normal(0, 0.01, rate * 7)
-            for times, tpl, err_ms in ((ref_times, chirp_a(rate), 61.0), (sonos_times, chirp_b(rate), 18.5)):
-                for t in times:
-                    i = round((t + (err_ms + 120.0) * 1000 - t0) / upf)
-                    if 0 <= i and i + len(tpl) < len(sig):
-                        sig[i : i + len(tpl)] += tpl * 0.3
-            query = f"kind=reference&rate={rate}&t0={t0}&upf={upf}&epoch=e1"
-            async with s.post(f"{base}/api/calibration/measure?{query}", data=sig.astype("<f4").tobytes()) as r:
-                out = await r.json()
-                assert r.status == 200, out
-                m = out["measurement"]
-                assert m["zone"] == zone_id and m["results"]["reference"]["ok"]
-                plan = out["status"]["plan"]
-                assert plan["ok"] and abs(plan["zones"][zone_id]["new_total_ms"] - 42.5) < 0.3
-            async with s.post(base + "/api/calibration/apply") as r:
-                assert r.status == 200
-            assert abs(bridge.cfg.sonos_offset_ms - 12.5) < 0.3  # zone keeps its own +30
-            assert abs(bridge.zones[zone_id].total_delay_ms - 42.5) < 0.3
-            async with s.post(base + "/api/calibration/stop") as r:
-                assert not (await r.json())["active"]
+            async def ha_states(request: web.Request) -> web.Response:
+                assert request.headers["Authorization"] == "Bearer tok"
+                eid = request.match_info.get("eid")
+                return web.json_response(next(x for x in states if x["entity_id"] == eid) if eid else states)
+
+            async def ha_service(request: web.Request) -> web.Response:
+                ha_calls.append((request.match_info["svc"], await request.json()))
+                return web.json_response([])
+
+            ha_app = web.Application()
+            ha_app.router.add_get("/api/states", ha_states)
+            ha_app.router.add_get("/api/states/{eid}", ha_states)
+            ha_app.router.add_post("/api/services/media_player/{svc}", ha_service)
+            ha_runner = web.AppRunner(ha_app)
+            await ha_runner.setup()
+            ha_port = free_port()
+            await web.TCPSite(ha_runner, "127.0.0.1", ha_port).start()
+            try:
+                async with s.put(base + "/api/config", json={"ha_url": f"127.0.0.1:{ha_port}", "ha_token": "tok"}) as r:
+                    assert r.status == 200
+                async with s.get(base + "/api/calibration/players") as r:
+                    players = {p["id"]: p for p in (await r.json())["players"]}
+                assert players["media_player.test_zone"]["zone_id"] == zone_id
+                assert not players["media_player.tv"]["music_assistant"] and "light.x" not in players
+
+                async with s.post(base + "/api/calibration/start", json={
+                        "players": ["media_player.shield", "media_player.test_zone"],
+                        "reference": "media_player.shield"}) as r:
+                    assert r.status == 200, await r.text()
+                assert ("join", {"entity_id": "media_player.shield",
+                                 "group_members": ["media_player.test_zone"]}) in ha_calls
+                play = next(d for svc, d in ha_calls if svc == "play_media")
+                assert play["media_content_id"].endswith("/media/calibration-48000.wav")
+
+                walk = [("media_player.shield", 0.0, 5.0), ("media_player.test_zone", 23.4, 40.0),
+                        ("media_player.shield", 0.0, 200.0)]
+                for i, (player, off, start) in enumerate(walk):
+                    async with s.post(base + "/api/calibration/solo", json={"player": player}) as r:
+                        assert (await r.json())["settle_ms"] >= 1500
+                    zone_muted = bridge.zones[zone_id].cal_muted
+                    assert zone_muted == (player != "media_player.test_zone")
+                    sig = record(3.71, off, start, seed=i).astype("<f4").tobytes()
+                    q = f"player={player}&recording=r1&start={start}&rate={RATE}"
+                    async with s.post(f"{base}/api/calibration/segment?{q}", data=sig) as r:
+                        out = await r.json()
+                        assert r.status == 200 and out["segment"]["ok"], out
+                assert ("volume_mute", {"entity_id": "media_player.shield", "is_volume_muted": True}) in ha_calls
+                plan = out["status"]["run"]["plan"]
+                entry = plan["players"]["media_player.test_zone"]
+                assert abs(entry["offset_ms"] - 23.4) < 0.3 and abs(entry["new_total_ms"] - 6.6) < 0.3
+                async with s.post(base + "/api/calibration/apply") as r:
+                    assert r.status == 200, await r.text()
+                assert abs(bridge.zones[zone_id].total_delay_ms - 6.6) < 0.3
+                async with s.post(base + "/api/calibration/stop") as r:
+                    assert (await r.json())["run"] is None
+                assert not bridge.zones[zone_id].cal_muted
+                assert ("volume_mute", {"entity_id": "media_player.shield", "is_volume_muted": False}) in ha_calls
+                assert ("media_stop", {"entity_id": "media_player.shield"}) in ha_calls
+                assert ("unjoin", {"entity_id": "media_player.test_zone"}) in ha_calls
+            finally:
+                await ha_runner.cleanup()
+            async with s.get(base + "/media/calibration-48000.wav", headers={"Range": "bytes=1000-"}) as r:
+                assert r.status == 206 and r.headers["Content-Range"].startswith("bytes 1000-")
+                assert len(await r.content.read(4096)) == 4096
+
             async with s.get(base + "/static/recorder-worklet.js") as r:
                 assert r.status == 200
 
-            async with s.put(base + "/api/config", json={"ui_password": "geheim", "ha_token": "abc"}) as r:
+            async with s.put(base + "/api/config", json={"ui_password": "geheim", "ha_token": "abc", "ha_url": ""}) as r:
                 assert r.status == 200
             async with s.get(base + "/api/status") as r:
                 assert r.status == 401
@@ -122,6 +159,6 @@ async def test_web_api(tmp_path: Path) -> None:
             async with s.delete(f"{base}/api/zones/{zone_id}", headers=AUTH) as r:
                 assert r.status == 200
         saved = cfg.read_text(encoding="utf-8")
-        assert "geheim" in saved and "zones: []" in saved and "sonos_offset_ms: 12." in saved
+        assert "geheim" in saved and "zones: []" in saved
     finally:
         await bridge.stop()

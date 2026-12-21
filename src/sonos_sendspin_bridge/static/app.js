@@ -105,7 +105,7 @@ function zoneCard(z) {
     z.sonos_streaming ? chip("ok", "Sonos verbonden") : chip("", "Sonos niet actief"),
     z.sonos_streaming ? (z.measured ? chip("ok", "gemeten") : chip("warn", "meten…")) : "",
     z.lock && z.lock.unavailable ? chip("bad", "positie niet leesbaar") : "",
-    z.calibrating ? chip("warn", "kalibratie actief") : "",
+    z.calibration_muted ? chip("warn", "stil voor kalibratie") : "",
   ].join("");
   const pair = s.pairing_code ? `<p>Koppelcode voor Music Assistant: <span class="pair">${esc(s.pairing_code)}</span></p>` : "";
   const err = [z.error, s.error].filter(Boolean).map((e) => `<div class="error">${esc(e)}</div>`).join("");
@@ -177,8 +177,9 @@ function render() {
   });
   $("#cal-help").innerHTML = cal
     ? `Open op je telefoon <a href="${cal}">${cal}</a> (accepteer de certificaatwaarschuwing) en volg de stappen:
-       starten, meten in de kamer met je Shield, daarna per kamer rondlopen en toepassen. Werkt over alle verdiepingen.
-       Kalibratietrack voor Music Assistant: <code>http://${esc(status.ip)}:${status.http_port}/media/calibration-48000.wav</code>.`
+       kies de spelers en een referentie (bijv. je Shield); de bridge start de piepjes zelf via Home Assistant en
+       zet tijdens elke meting de andere spelers stil. Meet de referentie, loop langs alle kamers en verdiepingen,
+       meet de referentie nog eens en klik op Toepassen.`
     : "Zet een HTTPS-poort aan om met je telefoon te kalibreren.";
 }
 

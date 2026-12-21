@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import struct
+from functools import lru_cache
 
 import numpy as np
 
@@ -80,9 +81,9 @@ def chirp(sample_rate: int, duration_s: float, f_start: float, f_end: float) -> 
 # zone plays during a calibration, each zone on its own random schedule, so a
 # phone can tell the zones apart by when their chirps arrive.
 CHIRP_A = (900.0, 5200.0, 0.04)
-CHIRP_B = (8000.0, 1500.0, 0.06)
 TRACK_SEED = 20261218
-TRACK_SECONDS = 180
+TRACK_SECONDS = 1500
+"""25 minutes: long enough to walk past every room without the track repeating."""
 
 
 def chirp_a(sample_rate: int) -> np.ndarray:
@@ -90,34 +91,46 @@ def chirp_a(sample_rate: int) -> np.ndarray:
     return chirp(sample_rate, seconds, f0, f1)
 
 
-def chirp_b(sample_rate: int) -> np.ndarray:
-    f0, f1, seconds = CHIRP_B
-    return chirp(sample_rate, seconds, f0, f1)
-
-
 def jittered_intervals(rng: np.random.Generator, count: int) -> np.ndarray:
-    """Gaps between calibration chirps: 0.7-1.3 s, never periodic, so arrivals map
-    to emissions without ambiguity even when the phone's own latency is unknown."""
+    """Gaps between calibration chirps: 0.7-1.3 s, never periodic, so a few seconds of
+    chirps tell exactly where in the track they are."""
     return rng.uniform(0.7, 1.3, count)
 
 
+@lru_cache(maxsize=4)
 def calibration_onsets_s(seconds: int = TRACK_SECONDS) -> np.ndarray:
-    """Where chirp A starts in the calibration track (seconds)."""
+    """Where the chirps start in the calibration track (seconds)."""
     rng = np.random.default_rng(TRACK_SEED)
     times = 2.0 + np.concatenate([[0.0], np.cumsum(jittered_intervals(rng, int(seconds) + 2))])
     return times[times < seconds - 0.5]
 
 
-def calibration_track(sample_rate: int, seconds: int = TRACK_SECONDS, amplitude: float = 0.5) -> np.ndarray:
-    """Mono int16 track, shape (n, 1): 2 s silence, then chirp A at jittered moments."""
+def calibration_pcm(sample_rate: int, start: int, count: int, seconds: int = TRACK_SECONDS,
+                    amplitude: float = 0.5) -> np.ndarray:
+    """Mono int16 samples ``start .. start+count`` of the calibration track."""
     total = sample_rate * seconds
-    out = np.zeros(total, dtype=np.float32)
+    count = max(0, min(count, total - start))
+    out = np.zeros(count, dtype=np.float32)
     a = chirp_a(sample_rate) * amplitude
     for t in calibration_onsets_s(seconds):
-        pos = round(t * sample_rate)
-        out[pos : pos + len(a)] += a[: total - pos]
-    pcm = np.clip(out * 32767, -32768, 32767).astype(np.int16)
-    return pcm.reshape(-1, 1)
+        pos = round(t * sample_rate) - start
+        if pos >= count or pos + len(a) <= 0:
+            continue
+        lo, hi = max(0, pos), min(count, pos + len(a))
+        out[lo:hi] += a[lo - pos : hi - pos]
+    return np.clip(out * 32767, -32768, 32767).astype(np.int16)
+
+
+def calibration_track(sample_rate: int, seconds: int = TRACK_SECONDS, amplitude: float = 0.5) -> np.ndarray:
+    """The whole track, mono int16, shape (n, 1). Mind the size for long tracks."""
+    return calibration_pcm(sample_rate, 0, sample_rate * seconds, seconds, amplitude).reshape(-1, 1)
+
+
+def wav_header(sample_rate: int, frames: int, channels: int = 1) -> bytes:
+    data = frames * channels * 2
+    return (b"RIFF" + struct.pack("<I", 36 + data) + b"WAVEfmt " +
+            struct.pack("<IHHIIHH", 16, 1, channels, sample_rate, sample_rate * channels * 2, channels * 2, 16) +
+            b"data" + struct.pack("<I", data))
 
 
 def test_tone(sample_rate: int, seconds: float, freq: float = 440.0, amplitude: float = 0.2) -> np.ndarray:

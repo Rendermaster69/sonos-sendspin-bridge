@@ -24,7 +24,6 @@ from sendspin.serve.server import SendspinPlayerServer  # noqa: E402
 from sonos_sendspin_bridge.audio import calibration_track, chirp_a  # noqa: E402
 from sonos_sendspin_bridge.calibration import matched_envelope  # noqa: E402
 from sonos_sendspin_bridge.config import ZoneConfig  # noqa: E402
-from sonos_sendspin_bridge.session import REFERENCE, CalibrationSession  # noqa: E402
 from sonos_sendspin_bridge.sonos import SonosDirectory  # noqa: E402
 from sonos_sendspin_bridge.zone import Zone  # noqa: E402
 
@@ -158,9 +157,9 @@ def track_chunk(start: int, n: int) -> bytes:
     return np.stack([v, v], axis=1).tobytes()
 
 
-async def test_calibration_chirps_land_where_logged(tmp_path: Path) -> None:
-    """Each logged Sonos chirp is in the stream at exactly the predicted sample, and each
-    logged reference time maps back onto a chirp A of the content."""
+async def test_calibration_track_plays_and_mute_silences(tmp_path: Path) -> None:
+    """The calibration chirps reach the Sonos stream; muting for calibration silences it
+    while the timing keeps running."""
     loop = asyncio.get_running_loop()
     server = SendspinPlayerServer(loop=loop, identity=Identity.generate(), server_name="test", allow_unencrypted=True)
     server_port = free_port()
@@ -219,51 +218,25 @@ async def test_calibration_chirps_land_where_logged(tmp_path: Path) -> None:
                 break
             await asyncio.sleep(0.1)
         assert zone.total_delay_ms == 12.5
-        session = CalibrationSession([zone.id])
-        zone.arm_calibration(session, 60)
-
         data = bytearray()
+        muted_at = None
         async with ClientSession() as http, http.get(f"http://127.0.0.1:{http_port}{zone.stream_path}") as resp:
-            deadline = loop.time() + 7.0
+            start = loop.time()
             async for chunk in resp.content.iter_chunked(8192):
                 data.extend(chunk)
-                if loop.time() > deadline:
+                if muted_at is None and loop.time() > start + 4.0:
+                    zone.set_calibration_mute(True)
+                    muted_at = len(data)
+                if loop.time() > start + 8.0:
                     break
-            model, client = zone.model, zone.link.client
-            assert model is not None and client is not None
-
+        assert zone.model is not None
         pcm = np.frombuffer(bytes(data[44 : 44 + (len(data) - 44) // 4 * 4]), dtype="<i2").reshape(-1, 2)[:, 0]
-        emissions = list(session.emissions[zone.id])
-        checked = 0
-        for t, _locked in emissions:
-            n = model.sample_at(t)
-            assert abs(n - round(n)) < 1e-3
-            n = round(n)
-            if n + len(zone._chirp) <= len(pcm):
-                assert np.array_equal(pcm[n : n + len(zone._chirp)], zone._chirp)
-                checked += 1
-        assert checked >= 4, (len(emissions), len(pcm))
-        # Nothing else is in the stream while calibrating.
-        mask = np.zeros(len(pcm), dtype=bool)
-        for t, _ in emissions:
-            n = round(model.sample_at(t))
-            mask[max(0, n) : n + len(zone._chirp)] = True
-        assert not pcm[~mask].any()
-
-        # Reference: map each logged time back to a content index; chirp A must start there.
-        starts = sorted(content)
-        received = np.zeros(starts[-1] + len(content[starts[-1]]) - starts[0])
-        for k in starts:
-            received[k - starts[0] : k - starts[0] + len(content[k])] = content[k]
-        env = matched_envelope(received, chirp_a(RATE).astype(np.float64))
-        refs = list(session.schedules(0, 1e18)[REFERENCE].times_us)
-        assert len(refs) >= 4
-        for t in refs:
-            idx = zone.buffer.ts_to_index(client.compute_server_time(int(t - client.output_delay_ms * 1000)))
-            i = round(idx) - starts[0]
-            lo = max(0, i - 200)
-            peak = lo + int(np.argmax(env[lo : i + 200]))
-            assert abs(peak - i) <= 24, f"reference off by {(peak - i) / RATE * 1000:.2f} ms"
+        before = pcm[: (muted_at - 44) // 4].astype(np.float64)
+        env = matched_envelope(before, chirp_a(RATE).astype(np.float64))
+        assert env.max() > 1000, "no chirps in the stream before muting"
+        tail = pcm[-RATE:]
+        assert not tail.any(), "zone still audible after calibration mute"
+        assert zone.status()["calibration_muted"] is True
     finally:
         await zone.stop()
         for t in tasks:
