@@ -90,7 +90,12 @@ class Calibrator:
     async def start(self, player_ids: list[str], reference: str, autoplay: bool = True) -> dict[str, Any]:
         async with self._lock:
             await self._stop_locked()
+            player_ids = [p for p in dict.fromkeys(player_ids) if p]
+            if not reference:
+                raise ValueError("Kies een referentie. Ververs de pagina als je deze melding na een update ziet.")
             known = {p["id"]: p for p in await self.players()}
+            if reference not in known:
+                raise ValueError(f"Onbekende referentie: {reference}")
             missing = [p for p in player_ids if p not in known]
             if missing:
                 raise ValueError(f"Onbekende speler(s): {', '.join(missing)}")

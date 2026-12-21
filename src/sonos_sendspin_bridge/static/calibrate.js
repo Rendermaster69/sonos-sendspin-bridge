@@ -99,7 +99,7 @@ async function startAudio() {
   sink.gain.value = 0;
   sink.connect(ctx.destination);
   try {
-    await ctx.audioWorklet.addModule("/static/recorder-worklet.js");
+    await ctx.audioWorklet.addModule("/static/recorder-worklet.js?v=3");
     const node = new AudioWorkletNode(ctx, "recorder", { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
     node.port.onmessage = (e) => addChunk(e.data.frame, e.data.data);
     src.connect(node);

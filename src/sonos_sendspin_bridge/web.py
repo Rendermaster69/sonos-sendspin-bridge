@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 STATIC = Path(__file__).parent / "static"
+NO_CACHE = {"Cache-Control": "no-cache"}
 PUBLIC_PREFIXES = ("/stream/", "/media/", "/healthz")
 GLOBAL_KEYS = [f.name for f in dataclasses.fields(BridgeConfig) if f.name != "zones"]
 SECRET_KEYS = ("ha_token", "ui_password")
@@ -76,7 +77,7 @@ def build_app(bridge: Bridge) -> web.Application:
 
     @routes.get("/")
     async def index(_: web.Request) -> web.FileResponse:
-        return web.FileResponse(STATIC / "index.html")
+        return web.FileResponse(STATIC / "index.html", headers=NO_CACHE)
 
     @routes.get("/healthz")
     async def healthz(_: web.Request) -> web.Response:
@@ -84,14 +85,15 @@ def build_app(bridge: Bridge) -> web.Application:
 
     @routes.get("/calibrate")
     async def calibrate_page(_: web.Request) -> web.FileResponse:
-        return web.FileResponse(STATIC / "calibrate.html")
+        return web.FileResponse(STATIC / "calibrate.html", headers=NO_CACHE)
 
     @routes.get("/static/{name}")
     async def static_file(request: web.Request) -> web.FileResponse:
         path = (STATIC / request.match_info["name"]).resolve()
         if path.parent != STATIC.resolve() or not path.is_file():
             raise web.HTTPNotFound()
-        return web.FileResponse(path)
+        # Always revalidate: after an update the phone must not keep running old scripts.
+        return web.FileResponse(path, headers=NO_CACHE)
 
     # -- streams the Sonos (and Music Assistant) fetch --------------------------------
 
