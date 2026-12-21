@@ -35,6 +35,8 @@ class ZoneConfig:
     """Sendspin listener port in 'listen' mode. 0 = base_port + zone index."""
     extra_delay_ms: float = 0.0
     """Your own fine-tuning: positive plays the Sonos later, negative earlier."""
+    calibrated: bool = False
+    """Set by the calibration. Zones that were never calibrated follow the shared Sonos offset."""
     prefill_ms: int = 1500
     """Audio kept queued inside the Sonos. Lower = less delay, higher = fewer dropouts."""
     startup_latency_ms: int = 600

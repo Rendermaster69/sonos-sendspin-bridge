@@ -9,6 +9,7 @@ import dataclasses
 import hmac
 import json
 import logging
+from collections import deque
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -25,6 +26,16 @@ if TYPE_CHECKING:
     from .app import Bridge
 
 logger = logging.getLogger(__name__)
+LOG_LINES: deque[str] = deque(maxlen=2000)
+
+
+class LogBuffer(logging.Handler):
+    """Keeps the last log lines for /api/logs."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        LOG_LINES.append(self.format(record))
+
+
 STATIC = Path(__file__).parent / "static"
 NO_CACHE = {"Cache-Control": "no-cache"}
 PUBLIC_PREFIXES = ("/stream/", "/media/", "/healthz")
@@ -133,7 +144,10 @@ def build_app(bridge: Bridge) -> web.Application:
         while frame < frames:
             count = min(rate, frames - frame)
             chunk = (await asyncio.to_thread(calibration_pcm, rate, frame, count)).tobytes()
-            await resp.write(chunk[skip:])
+            try:
+                await resp.write(chunk[skip:])
+            except ConnectionError:
+                return resp  # the player stopped or is only probing the file
             skip = 0
             frame += count
         await resp.write_eof()
@@ -169,6 +183,10 @@ def build_app(bridge: Bridge) -> web.Application:
                 "zones": zones,
             }
         )
+
+    @routes.get("/api/logs")
+    async def logs(_: web.Request) -> web.Response:
+        return web.Response(text="\n".join(LOG_LINES))
 
     @routes.get("/api/config")
     async def get_config(_: web.Request) -> web.Response:
@@ -307,6 +325,7 @@ def build_app(bridge: Bridge) -> web.Application:
             "id": zid, "name": z.cfg.name, "sonos_streaming": z.status()["sonos_streaming"],
             "stream_active": z.stream_active, "measured": z.status()["measured"],
             "total_delay_ms": round(z.total_delay_ms, 1), "muted": z.cal_muted,
+            "timing_ready": z.timing_ready,
         } for zid, z in bridge.zones.items()]
         return out
 
@@ -360,6 +379,10 @@ def build_app(bridge: Bridge) -> web.Application:
             raise bad_request(ValueError("Opname heeft een vreemde lengte."))
         samples = np.frombuffer(raw, dtype="<f4")
         result = await asyncio.to_thread(analyze_segment, samples, rate, start_s)
+        if not result.ok:
+            result.message += await cal.explain_failure(player)
+        logger.info("Calibration segment %s: ok=%s matched=%d found=%d expected=%d level=%.0f dB (%s)", player,
+                    result.ok, len(result.arrivals), result.found, result.expected, result.level_db, result.message)
         seg = run.add(player, recording, start_s, result)
         return web.json_response({"segment": seg.as_dict(), "status": calibration_status()})
 

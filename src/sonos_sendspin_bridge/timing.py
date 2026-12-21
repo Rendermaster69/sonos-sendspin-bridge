@@ -66,6 +66,8 @@ class ContentCursor:
         self.hard_threshold = hard_threshold
         self.max_slip_per_block = max_slip_per_block
         self.position: int | None = None
+        self.error = 0.0
+        """Samples between the ideal and the actual position, after the last block."""
         self.jumps = 0
         self.slips = 0
 
@@ -76,6 +78,7 @@ class ContentCursor:
         """Return the content index for the next block, given the ideal (float) index."""
         if self.position is None:
             self.position = round(ideal)
+            self.error = 0.0
             return self.position
         err = ideal - self.position
         if abs(err) > self.hard_threshold:
@@ -85,6 +88,7 @@ class ContentCursor:
             step = int(min(self.max_slip_per_block, abs(err)))
             self.position += step if err > 0 else -step
             self.slips += step
+        self.error = ideal - self.position
         return self.position
 
     def advance(self, count: int) -> None:

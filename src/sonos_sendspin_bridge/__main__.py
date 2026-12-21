@@ -11,6 +11,7 @@ from pathlib import Path
 from . import __version__
 from .app import run
 from .config import load_config
+from .web import LogBuffer
 
 
 def main() -> None:
@@ -24,6 +25,9 @@ def main() -> None:
     data_dir = Path(args.data) if args.data else config_path.parent
     level = load_config(config_path).log_level.upper()
     logging.basicConfig(level=level, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
+    buffer = LogBuffer()
+    buffer.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s"))
+    logging.getLogger().addHandler(buffer)
     for noisy in ("soco", "urllib3", "aiohttp.access"):
         logging.getLogger(noisy).setLevel(max(logging.WARNING, logging.getLogger().level))
     logging.getLogger(__name__).info("Sonos Sendspin Bridge %s", __version__)

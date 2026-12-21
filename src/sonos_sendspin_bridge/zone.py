@@ -35,6 +35,8 @@ logger = logging.getLogger(__name__)
 
 BLOCK_MS = 20
 WAV_DATA_BYTES = 0x7FFFFF00  # what the WAV header announces (about 3 hours)
+STALL_S = 8.0  # playback position stuck this long while we stream = the Sonos hangs
+RESTART_BACKOFF_S = 10.0
 
 
 class Zone:
@@ -71,9 +73,13 @@ class Zone:
         self.last_error: str | None = None
         self.cal_muted = False
         """Silenced by the calibration while another player is measured."""
+        self._timing_changed = time.monotonic()
+        self._startup_ms: float | None = None
+        """Start latency measured on an earlier connection: a better guess than the default."""
+        self._progress: tuple[float, int] | None = None  # (when it last moved, position in s)
         self._gap_open = False
         # underruns: gaps in the middle of a stream (the end of a stream is not one).
-        self.stats: dict[str, Any] = {"underruns": 0, "blocks": 0, "bytes": 0, "sonos_starts": 0}
+        self.stats: dict[str, Any] = {"underruns": 0, "blocks": 0, "bytes": 0, "sonos_starts": 0, "recoveries": 0}
         self._tone: np.ndarray | None = None
         self._tone_pos = 0
         self._data_event = asyncio.Event()
@@ -83,6 +89,7 @@ class Zone:
         self._last_sonos_volume: int | None = None
         self._t_conn_us: int | None = None
         self._last_restart = 0.0
+        self._headroom_us = 0.0
         self.link = SendspinLink(
             name=cfg.name,
             data_dir=data_dir,
@@ -111,7 +118,23 @@ class Zone:
 
     @property
     def lead_time_ms(self) -> float:
-        return float(self.cfg.prefill_ms + self.cfg.lead_margin_ms)
+        # Playing earlier (negative delay) needs the content that much sooner.
+        early = math.ceil(max(0.0, -self.total_delay_ms) / 100.0) * 100
+        return float(self.cfg.prefill_ms + self.cfg.lead_margin_ms + early)
+
+    @property
+    def timing_ready(self) -> bool:
+        """The timing is measured and has been steady long enough to be heard."""
+        model = self.model
+        if model is None or not self.stream_active:
+            return False
+        if self.cfg.auto_measure and not self.lock.unavailable:
+            est = self.lock.estimate()
+            if est is None or est.edges < 12 or est.uncertainty_ms > 20.0:
+                return False
+        if abs(self.cursor.error) > self.rate * 0.002:
+            return False  # still sliding towards a new estimate
+        return time.monotonic() - self._timing_changed > self.cfg.prefill_ms / 1000.0 + 1.5
 
     def now_us(self) -> int:
         client = self.link.client
@@ -287,7 +310,12 @@ class Zone:
         sid = self.session_id
         t_conn = self.now_us()
         self._t_conn_us = t_conn
-        model = PlaybackModel(self.rate, p0_us=t_conn + self.cfg.startup_latency_ms * 1000.0)
+        guess_ms = self.cfg.startup_latency_ms if self._startup_ms is None else self._startup_ms
+        model = PlaybackModel(self.rate, p0_us=t_conn + guess_ms * 1000.0)
+        # Until the measurement locks, send as far ahead as the default guess would:
+        # the Sonos needs that first burst to start playing.
+        self._headroom_us = max(0.0, self.cfg.startup_latency_ms - guess_ms) * 1000.0
+        self._progress = None
         self.model = model
         self.lock.reset()
         self.cursor.reset()
@@ -356,7 +384,7 @@ class Zone:
         n = 0
         while sid == self.session_id:
             prefill_us = self.cfg.prefill_ms * 1000.0
-            write_at = model.audible_time_us(n) - prefill_us
+            write_at = model.audible_time_us(n) - prefill_us - (0.0 if model.measured else self._headroom_us)
             delay = (write_at - self.now_us()) / 1e6
             if delay > 0:
                 await asyncio.sleep(delay)
@@ -379,7 +407,10 @@ class Zone:
             self.cursor.reset()
             return self._mix_tone(np.zeros((count, 2), dtype=np.int16))
         server_t = client.compute_server_time(int(audible - self.total_delay_ms * 1000.0))
+        before = (self.cursor.position, self.cursor.jumps)
         start = self.cursor.plan(self.buffer.ts_to_index(server_t))
+        if before[0] is None or self.cursor.jumps != before[1]:
+            self._timing_changed = time.monotonic()
         end = start + count
         # Data should already be here (we asked for lead time); if the stream has
         # begun but this block is not complete yet, wait while the Sonos still has
@@ -442,8 +473,14 @@ class Zone:
                 t0, t1, rel, uri = await self.speaker.position_poll(self.now_us)
                 if not self._is_our_uri(uri):
                     continue
+                if await self._check_stall(rel):
+                    continue
                 self.lock.add_poll(t0, t1, rel)
                 est = self.lock.estimate()
+                if self.lock.locked and est is not None and self._t_conn_us is not None:
+                    latency = (est.p0_us - self._t_conn_us) / 1000.0
+                    if 0.0 <= latency <= 3000.0:
+                        self._startup_ms = latency
                 if est is not None and model is self.model and abs(est.p0_us - model.p0_us) < 15_000_000:
                     # p0 and period come as a pair: apply both (period is nominal until drift is fitted).
                     model.update(p0_us=est.p0_us, rate=self.rate * 1_000_000.0 / est.period_us)
@@ -453,6 +490,45 @@ class Zone:
                 logger.debug("[%s] position poll failed: %s", self.id, err)
                 await asyncio.sleep(1.0)
 
+    async def _check_stall(self, rel: int | None) -> bool:
+        """Restart a Sonos that hangs. Without this it stays silent until the TCP
+        connection times out, which can take a minute. Returns True when restarted."""
+        now = time.monotonic()
+        if rel is None:
+            return False
+        if self._progress is None or rel != self._progress[1]:
+            self._progress = (now, rel)
+            return False
+        stuck = now - self._progress[0]
+        # A position that never moved can also be a Sonos that does not report it.
+        if rel == 0 or stuck < STALL_S or not self.stream_active or self.speaker is None:
+            return False
+        if now - self._last_restart < RESTART_BACKOFF_S:
+            return False
+        state = await self.speaker.transport_state()
+        if state == "PAUSED_PLAYBACK":
+            return False  # paused on purpose
+        logger.warning("[%s] Sonos stuck at %d s for %.0f s (%s), restarting the stream",
+                       self.id, rel, stuck, state)
+        await self._recover()
+        return True
+
+    async def _recover(self) -> None:
+        self._last_restart = time.monotonic()
+        self._progress = None
+        self.stats["recoveries"] += 1
+        await self.ensure_sonos_playing(force=True)
+
+    async def _check_lost_stream(self) -> None:
+        """Music is playing but the Sonos has no connection to us: keep trying, unless
+        someone picked another source on the Sonos."""
+        if (self.model is not None or not self.stream_active or not self.cfg.takeover or self.speaker is None
+                or time.monotonic() - self._last_restart < RESTART_BACKOFF_S):
+            return
+        if self._is_our_uri(await self.speaker.current_uri()):
+            logger.warning("[%s] Sonos lost the stream while music is playing, reconnecting", self.id)
+            await self._recover()
+
     async def _monitor_loop(self) -> None:
         """Idle handling, Sonos ownership and volume changes made on the Sonos itself."""
         while True:
@@ -461,6 +537,9 @@ class Zone:
                 if self.speaker is None:
                     await self.resolve_speaker()
                     continue
+                if self.link.lead_time_ms != self.lead_time_ms:
+                    self.link.set_lead_time(self.lead_time_ms)
+                await self._check_lost_stream()
                 idle_for = time.monotonic() - self.last_activity
                 model = self.model
                 if model is not None:
@@ -525,6 +604,7 @@ class Zone:
             "extra_delay_ms": self.cfg.extra_delay_ms,
             "total_delay_ms": round(self.total_delay_ms, 1),
             "calibration_muted": self.cal_muted,
+            "timing_ready": self.timing_ready,
             "cursor": {"jumps": self.cursor.jumps, "slips": self.cursor.slips},
             "stats": self.stats,
             "error": self.last_error,

@@ -99,7 +99,7 @@ async function startAudio() {
   sink.gain.value = 0;
   sink.connect(ctx.destination);
   try {
-    await ctx.audioWorklet.addModule("/static/recorder-worklet.js?v=3");
+    await ctx.audioWorklet.addModule("/static/recorder-worklet.js?v=4");
     const node = new AudioWorkletNode(ctx, "recorder", { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
     node.port.onmessage = (e) => addChunk(e.data.frame, e.data.data);
     src.connect(node);
@@ -139,6 +139,24 @@ async function requestWakeLock() {
 
 // ---- measuring ---------------------------------------------------------------------------
 
+// A Sonos that just started needs up to half a minute before its timing is measured.
+// Recording earlier would catch the moment it shifts, and the beeps would not line up.
+async function waitForTiming(player, btn) {
+  const zoneId = st.status?.run?.players[player]?.zone_id;
+  if (!zoneId) return;
+  for (let t = 0; t < 60; t += 1) {
+    st.status = await api("GET", "/api/calibration");
+    const z = st.status.zones.find((x) => x.id === zoneId);
+    if (!z || z.timing_ready) return;
+    if (!z.stream_active && t > 15) {
+      throw new Error("deze Sonos krijgt geen geluid van Music Assistant. Zit hij in de groep die de track speelt?");
+    }
+    btn.textContent = `Sonos-timing bepalen… ${t}s`;
+    await sleep(1000);
+  }
+  throw new Error("de timing van deze Sonos werd niet stabiel. Probeer het nog eens.");
+}
+
 async function measure(player, btn) {
   const label = btn.textContent;
   try {
@@ -148,6 +166,7 @@ async function measure(player, btn) {
       btn.textContent = `Even wachten… ${Math.ceil(left / 1000)}`;
       await sleep(250);
     }
+    await waitForTiming(player, btn);
     const seconds = 7;
     const startFrame = st.lastFrame;
     const recording = st.recording;
@@ -176,11 +195,13 @@ function renderPlayers() {
     box.innerHTML = `<p class="help">Geen spelers gevonden.</p>`;
     return;
   }
-  const firstRef = (st.players.find((p) => p.music_assistant && !p.zone_id) || st.players[0]).id;
+  const usable = st.players.filter((p) => p.music_assistant && !p.zone_id && !p.same_sonos);
+  const firstRef = (usable.find((p) => /shield/i.test(p.name)) || usable[0] || st.players[0]).id;
   box.innerHTML = `<div style="overflow-x:auto"><table class="plan"><thead><tr><th>Mee</th><th>Referentie</th><th>Speler</th><th></th></tr></thead><tbody>${
     st.players.map((p) => {
-      const can = p.music_assistant;
-      const note = p.zone_id ? "Sonos via bridge (wordt gecorrigeerd)" : can ? "Music Assistant" : "niet via Music Assistant: speelt niet in sync";
+      const can = p.music_assistant && !p.same_sonos;
+      const note = p.zone_id ? "Sonos via bridge (wordt gecorrigeerd)" : can ? "Music Assistant"
+        : p.same_sonos ? "zelfde Sonos: gebruik de versie met (Sonos bridge)" : "niet via Music Assistant: speelt niet in sync";
       return `<tr><td><input type="checkbox" data-player="${esc(p.id)}" ${can ? "" : "disabled"} ${can && (p.zone_id || p.id === firstRef) ? "checked" : ""}></td>
         <td><input type="radio" name="ref" value="${esc(p.id)}" ${can ? "" : "disabled"} ${p.id === firstRef ? "checked" : ""}></td>
         <td>${esc(p.name)}</td><td class="help">${esc(note)}</td></tr>`;

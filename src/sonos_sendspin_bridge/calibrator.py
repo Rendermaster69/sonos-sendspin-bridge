@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import statistics
 from typing import TYPE_CHECKING, Any
 
 from .homeassistant import FEATURE_VOLUME_MUTE, FEATURE_VOLUME_SET, HomeAssistant, HomeAssistantError
@@ -68,12 +69,14 @@ class Calibrator:
             self.ha_players = []
             self.ha_error = "Home Assistant is niet ingesteld: alleen de Sonos-zones van de bridge zijn beschikbaar."
         zones_seen = set()
+        rooms = {_norm(z.cfg.speaker) for z in self.bridge.zones.values()}
         for p in self.ha_players:
             zid = self._zone_for(p["name"]) if p["music_assistant"] else None
             if zid:
                 zones_seen.add(zid)
             found.append({"id": p["entity_id"], "name": p["name"], "state": p["state"],
-                          "music_assistant": p["music_assistant"], "zone_id": zid, "via": "ha"})
+                          "music_assistant": p["music_assistant"], "zone_id": zid, "via": "ha",
+                          "same_sonos": zid is None and _norm(p["name"]) in rooms})
         for zid, zone in self.bridge.zones.items():
             if zid not in zones_seen:
                 found.append({"id": ZONE_PREFIX + zid, "name": zone.cfg.name, "state": None,
@@ -102,6 +105,9 @@ class Calibrator:
             if reference not in player_ids:
                 player_ids = [reference, *player_ids]
             infos = {pid: self._info(known[pid]) for pid in player_ids}
+            logger.info("Calibration start: reference %s, players %s", reference, player_ids)
+            self._saved.clear()
+            self._muted.clear()
             self.run = CalibrationRun(infos, reference)
             note = None
             if autoplay:
@@ -189,7 +195,8 @@ class Calibrator:
     async def _ha_mute(self, entity: str, mute: bool) -> bool:
         if mute == (entity in self._muted):
             return False
-        if mute:
+        if mute and entity not in self._saved:
+            # Only the first time: later on HA may still report our own mute.
             st = await self.ha.state(entity)
             attrs = st.get("attributes", {})
             self._saved[entity] = {"muted": attrs.get("is_volume_muted"), "volume": attrs.get("volume_level"),
@@ -210,6 +217,26 @@ class Calibrator:
             self._muted.discard(entity)
         return True
 
+    async def explain_failure(self, player: str) -> str:
+        """Why a measurement may have heard nothing: is the player playing at all?"""
+        assert self.run is not None
+        info = self.run.players[player]
+        zone = self.bridge.zones.get(info.zone_id or "")
+        if zone is not None:
+            if not zone.stream_active:
+                return " Deze Sonos krijgt geen geluid van Music Assistant: zit hij in de groep die de track speelt?"
+            if not zone.timing_ready:
+                return " De timing van deze Sonos lag nog niet vast; wacht even en meet opnieuw."
+            return ""
+        if self.ha.configured and not player.startswith(ZONE_PREFIX):
+            try:
+                state = (await self.ha.state(player)).get("state")
+            except HomeAssistantError:
+                return ""
+            if state != "playing":
+                return f" Volgens Home Assistant speelt deze speler niet (status: {state})."
+        return ""
+
     # -- apply -----------------------------------------------------------------------------
 
     def apply(self) -> dict[str, Any]:
@@ -218,15 +245,28 @@ class Calibrator:
         plan = self.run.plan()
         if not plan.ok:
             raise ValueError(plan.message)
-        changed = {}
-        for pid, entry in plan.players.items():
-            info = self.run.players[pid]
-            if "new_total_ms" in entry and info.zone_id in self.bridge.zones:
-                zone = self.bridge.zones[info.zone_id]
-                extra = entry["new_total_ms"] - self.bridge.cfg.sonos_offset_ms
-                zone.set_extra_delay(extra)
-                changed[info.zone_id] = round(zone.cfg.extra_delay_ms, 2)
-                info.total_delay_ms = zone.total_delay_ms
+        cfg = self.bridge.cfg
+        measured = {self.run.players[pid].zone_id: entry["new_total_ms"]
+                    for pid, entry in plan.players.items()
+                    if "new_total_ms" in entry and self.run.players[pid].zone_id in self.bridge.zones}
+        if not measured:
+            raise ValueError("Er is nog geen Sonos-zone gemeten.")
+        ref_zone = self.run.players[self.run.reference].zone_id
+        # Zones with a delay of their own keep it; zones never tuned follow the shared offset,
+        # because the Sonos players share most of their latency.
+        targets = {zid: z.total_delay_ms for zid, z in self.bridge.zones.items()
+                   if z.cfg.calibrated or z.cfg.extra_delay_ms != 0 or zid == ref_zone}
+        targets.update(measured)
+        cfg.sonos_offset_ms = round(max(-5000.0, min(5000.0, statistics.median(targets.values()))), 2)
+        for zid, total in targets.items():
+            zone = self.bridge.zones[zid]
+            zone.set_extra_delay(round(total - cfg.sonos_offset_ms, 2))
+            zone.cfg.calibrated = True
+        for info in self.run.players.values():
+            if info.zone_id in self.bridge.zones:
+                info.total_delay_ms = self.bridge.zones[info.zone_id].total_delay_ms
+        changed = {zid: round(z.total_delay_ms, 2) for zid, z in self.bridge.zones.items()}
+        logger.info("Calibration applied: total delays %s", changed)
         self.bridge.save()
         # Old measurements describe the old delays: start fresh for a check round.
         self.run.segments.clear()
