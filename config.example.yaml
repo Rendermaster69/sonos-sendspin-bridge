@@ -31,7 +31,7 @@ zones:
     volume_mode: sonos                # sonos | software | fixed
     max_volume: 100                   # cap for the Sonos hardware volume (%)
     keep_alive: true                  # keep the Sonos stream open (silent) between songs
-    idle_timeout_s: 0                 # stop the Sonos after this many idle seconds (0 = never)
+    idle_timeout_s: 300               # let go of the Sonos after this many idle seconds (0 = never)
     takeover: true                    # start the Sonos automatically when Music Assistant plays
     codec: wav                        # wav (lossless, lowest CPU) | flac (lossless, less bandwidth)
     sample_rate: 44100                # 44100 | 48000

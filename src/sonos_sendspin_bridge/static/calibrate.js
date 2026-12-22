@@ -99,7 +99,7 @@ async function startAudio() {
   sink.gain.value = 0;
   sink.connect(ctx.destination);
   try {
-    await ctx.audioWorklet.addModule("/static/recorder-worklet.js?v=4");
+    await ctx.audioWorklet.addModule("/static/recorder-worklet.js?v=5");
     const node = new AudioWorkletNode(ctx, "recorder", { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
     node.port.onmessage = (e) => addChunk(e.data.frame, e.data.data);
     src.connect(node);
@@ -213,6 +213,16 @@ function describe(seg) {
   return `<span class="${seg.ok ? "" : "error"}">${esc(seg.message)}</span>`;
 }
 
+// Does this player get the track? Only the bridge's own zones are certain enough to block on.
+function soundInfo(run, pid) {
+  const ok = run.sound?.[pid];
+  if (ok === true) return { text: "✓ krijgt geluid", block: false, bad: false };
+  if (ok !== false) return { text: "", block: false, bad: false };
+  const zone = run.players[pid].zone_id !== null;
+  if (run.age_s < 35) return { text: "wacht op geluid van Music Assistant…", block: zone, bad: false };
+  return { text: "krijgt geen geluid van Music Assistant. Staat hij aan en in de groep?", block: zone, bad: true };
+}
+
 function renderRun() {
   const s = st.status;
   const run = s && s.run;
@@ -231,9 +241,11 @@ function renderRun() {
     const p = run.players[pid];
     const segs = run.segments.filter((x) => x.player === pid);
     const last = segs[segs.length - 1];
-    return `<tr><td><b>${esc(p.name)}</b>${pid === run.reference ? " (referentie)" : ""}<br>${describe(last)}
+    const sound = soundInfo(run, pid);
+    return `<tr><td><b>${esc(p.name)}</b>${pid === run.reference ? " (referentie)" : ""}
+        <span class="${sound.bad ? "error" : "help"}">${esc(sound.text)}</span><br>${describe(last)}
         ${segs.length ? `<span class="help"> · ${segs.length}× gemeten</span> <button data-forget="${last.id}" title="Laatste meting vergeten">×</button>` : ""}</td>
-      <td><button class="primary" data-measure="${esc(pid)}" ${st.busy || !st.started ? "disabled" : ""}>Meet hier</button></td></tr>`;
+      <td><button class="primary" data-measure="${esc(pid)}" ${st.busy || !st.started || sound.block ? "disabled" : ""}>Meet hier</button></td></tr>`;
   }).join("")}</tbody></table></div>`;
 
   const plan = run.plan;
@@ -320,9 +332,20 @@ $("#apply").onclick = async () => {
   }
 };
 $("#stop").onclick = async () => {
-  st.status = await api("POST", "/api/calibration/stop");
-  renderRun();
-  toast("Kalibratie gestopt; alle spelers staan weer aan.");
+  const btn = $("#stop");
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "Groepen terugzetten…";
+  try {
+    st.status = await api("POST", "/api/calibration/stop");
+    renderRun();
+    toast("Kalibratie gestopt; geluid en groepen zijn teruggezet.");
+  } catch (e) {
+    toast("Stoppen mislukt: " + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
 };
 document.addEventListener("click", async (ev) => {
   const m = ev.target.closest("button[data-measure]");

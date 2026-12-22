@@ -39,7 +39,8 @@ class LogBuffer(logging.Handler):
 STATIC = Path(__file__).parent / "static"
 NO_CACHE = {"Cache-Control": "no-cache"}
 PUBLIC_PREFIXES = ("/stream/", "/media/", "/healthz")
-GLOBAL_KEYS = [f.name for f in dataclasses.fields(BridgeConfig) if f.name != "zones"]
+GLOBAL_KEYS = [f.name for f in dataclasses.fields(BridgeConfig)
+               if f.name not in ("zones", "guard_groups", "settings_version")]
 SECRET_KEYS = ("ha_token", "ui_password")
 NO_RESTART_KEYS = ("ma_url", "ha_url", "ha_token", "ui_password", "log_level", "sonos_offset_ms")
 
@@ -334,6 +335,7 @@ def build_app(bridge: Bridge) -> web.Application:
 
     @routes.get("/api/calibration")
     async def calibration_get(_: web.Request) -> web.Response:
+        cal.touch()
         return web.json_response(calibration_status())
 
     @routes.get("/api/calibration/players")
@@ -354,6 +356,7 @@ def build_app(bridge: Bridge) -> web.Application:
     @routes.post("/api/calibration/solo")
     async def calibration_solo(request: web.Request) -> web.Response:
         data = await body(request)
+        cal.touch()
         try:
             settle = await cal.solo(data.get("player") or None)
         except ValueError as err:
@@ -365,6 +368,7 @@ def build_app(bridge: Bridge) -> web.Application:
         run = cal.run
         if run is None:
             raise bad_request(ValueError("Er loopt geen kalibratie."))
+        cal.touch()
         q = request.query
         try:
             rate = int(q["rate"])
@@ -404,6 +408,28 @@ def build_app(bridge: Bridge) -> web.Application:
     async def calibration_stop(_: web.Request) -> web.Response:
         await cal.stop()
         return web.json_response(calibration_status())
+
+    # -- group guard -----------------------------------------------------------------------
+
+    @routes.get("/api/groups")
+    async def groups_get(_: web.Request) -> web.Response:
+        return web.json_response(await bridge.groups.overview())
+
+    @routes.put("/api/groups/{group}")
+    async def groups_put(request: web.Request) -> web.Response:
+        members = (await body(request)).get("members")
+        if not isinstance(members, list) or not all(isinstance(m, str) for m in members):
+            raise bad_request(ValueError("Lijst met spelers verwacht."))
+        try:
+            restored = await bridge.groups.guard(request.match_info["group"], members)
+        except ValueError as err:
+            raise bad_request(err) from err
+        return web.json_response({"ok": True, "restored": restored})
+
+    @routes.delete("/api/groups/{group}")
+    async def groups_delete(request: web.Request) -> web.Response:
+        bridge.groups.unguard(request.match_info["group"])
+        return web.json_response({"ok": True})
 
     @routes.get("/api/sonos")
     async def sonos_list(_: web.Request) -> web.Response:

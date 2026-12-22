@@ -50,7 +50,7 @@ class ZoneConfig:
     max_volume: int = 100
     keep_alive: bool = True
     """Keep the Sonos stream running (silent) between songs, for instant sync."""
-    idle_timeout_s: int = 0
+    idle_timeout_s: int = 300
     """Stop the Sonos stream after this many idle seconds (0 = never)."""
     takeover: bool = True
     """Grab the Sonos when Music Assistant starts playing on this player."""
@@ -105,6 +105,10 @@ class BridgeConfig:
     sonos_offset_ms: float = 0.0
     """Delay correction shared by every Sonos zone (ms), on top of each zone's own
     extra delay. Set by the calibration; positive plays the Sonos later."""
+    guard_groups: dict[str, list[str]] = field(default_factory=dict)
+    """Music Assistant groups to keep complete: Home Assistant entity id -> its players."""
+    settings_version: int = 2
+    """Only used to update settings files written by older versions."""
 
     def zone(self, zone_id: str) -> ZoneConfig | None:
         return next((z for z in self.zones if z.zone_id == zone_id), None)
@@ -152,6 +156,12 @@ def load_config(path: Path, env: dict[str, str] | None = None) -> BridgeConfig:
     if path.exists():
         data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     zones_raw = data.pop("zones", []) or []
+    if zones_raw and int(data.get("settings_version") or 1) < 2:
+        # Version 1 never let go of the Sonos, so every room looked busy all day.
+        for z in zones_raw:
+            if not z.get("idle_timeout_s"):
+                z["idle_timeout_s"] = 300
+        data["settings_version"] = 2
     known = {f.name for f in fields(BridgeConfig)} - {"zones"}
     cfg = BridgeConfig(**{k: v for k, v in data.items() if k in known})
     zone_fields = {f.name for f in fields(ZoneConfig)}

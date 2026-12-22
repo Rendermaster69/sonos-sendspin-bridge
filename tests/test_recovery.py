@@ -72,6 +72,7 @@ async def test_paused_or_idle_is_left_alone(tmp_path: Path) -> None:
 
 async def test_lost_stream_reconnects_unless_other_source(tmp_path: Path) -> None:
     zone = make_zone(tmp_path)
+    zone.last_activity = time.monotonic() - 60  # the stream has been going for a while
     zone.speaker.uri = "x-rincon-stream:other"
     await zone._check_lost_stream()
     assert zone.starts == 0
@@ -126,3 +127,49 @@ async def test_apply_shares_the_sonos_offset(tmp_path: Path, old: float) -> None
         assert zones["c"].total_delay_ms == pytest.approx(-509.75, abs=0.1)
     else:
         assert zones["b"].total_delay_ms == zones["c"].total_delay_ms == pytest.approx(-500, abs=0.1)
+
+
+class PlayingSpeaker(FakeSpeaker):
+    """Accepts play commands; the Sonos itself fetches the stream a bit later."""
+
+    def __init__(self, zone: Zone) -> None:
+        super().__init__(zone)
+        self.uri, self.plays, self.stops = "", 0, 0
+
+    async def play_stream(self, url: str, title: str, mime: str) -> None:
+        self.uri, self.plays = url, self.plays + 1
+
+    async def stop(self) -> None:
+        self.stops += 1
+
+
+def real_zone(tmp_path: Path) -> Zone:
+    zone = make_zone(tmp_path, volume_mode="fixed")
+    del zone.ensure_sonos_playing  # the real one
+    zone.speaker = PlayingSpeaker(zone)  # type: ignore[assignment]
+    return zone
+
+
+async def test_a_start_is_not_cut_off_by_a_second_one(tmp_path: Path) -> None:
+    zone = real_zone(tmp_path)
+    zone.last_activity = time.monotonic() - 100
+    assert await zone.ensure_sonos_playing()
+    assert await zone.ensure_sonos_playing()  # still connecting
+    await zone._check_lost_stream()
+    assert zone.speaker.plays == 1 and zone.stats["recoveries"] == 0
+    zone._last_start = time.monotonic() - 60  # never connected: now it is really lost
+    await zone._check_lost_stream()
+    assert zone.speaker.plays == 2 and zone.stats["recoveries"] == 1
+
+
+async def test_idle_release_and_start_again(tmp_path: Path) -> None:
+    zone = real_zone(tmp_path)
+    await zone.ensure_sonos_playing()
+    zone.model = PlaybackModel(44100, 0.0)
+    assert not await zone.stop_sonos(only_idle=True)  # music is playing
+    zone.stream_active = False
+    assert await zone.stop_sonos(only_idle=True)
+    assert zone.speaker.stops == 1 and not zone.session_writer_running
+    zone.stream_active = True
+    assert await zone.ensure_sonos_playing()  # the Sonos still shows our address, but must play again
+    assert zone.speaker.plays == 2

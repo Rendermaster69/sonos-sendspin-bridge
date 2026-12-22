@@ -13,6 +13,7 @@ from aiohttp import web
 from . import __version__
 from .config import BridgeConfig, ZoneConfig, load_config, save_config
 from .calibrator import Calibrator
+from .groups import GroupGuard
 from .sonos import SonosDirectory
 from .tls import ssl_context
 from .zone import Zone
@@ -39,6 +40,7 @@ class Bridge:
         self._zone_lock = asyncio.Lock()
         self.version = __version__
         self.calibrator = Calibrator(self)
+        self.groups = GroupGuard(self)
 
     # -- addresses -------------------------------------------------------------------
 
@@ -125,8 +127,10 @@ class Bridge:
             except Exception as err:  # noqa: BLE001
                 logger.warning("HTTPS disabled: %s", err)
         await self.start_zones()
+        self.groups.start()
 
     async def stop(self) -> None:
+        await self.groups.stop()
         await self.calibrator.stop()
         await self.stop_zones()
         for runner in self._runners:

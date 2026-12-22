@@ -37,6 +37,7 @@ BLOCK_MS = 20
 WAV_DATA_BYTES = 0x7FFFFF00  # what the WAV header announces (about 3 hours)
 STALL_S = 8.0  # playback position stuck this long while we stream = the Sonos hangs
 RESTART_BACKOFF_S = 10.0
+CONNECT_GRACE_S = 8.0  # how long a Sonos may take to fetch the stream after we told it to play
 
 
 class Zone:
@@ -89,6 +90,8 @@ class Zone:
         self._last_sonos_volume: int | None = None
         self._t_conn_us: int | None = None
         self._last_restart = 0.0
+        self._last_start = -1000.0
+        """When we last told the Sonos to play; it needs a moment to connect."""
         self._headroom_us = 0.0
         self.link = SendspinLink(
             name=cfg.name,
@@ -253,7 +256,11 @@ class Zone:
             if speaker is None:
                 return False
             try:
-                if not force and self.session_writer_running and self._is_our_uri(await speaker.current_uri()):
+                # Just told to play and still connecting counts too: a second play command
+                # would only cut off the first.
+                connecting = time.monotonic() - self._last_start < CONNECT_GRACE_S
+                if (not force and (self.session_writer_running or connecting)
+                        and self._is_our_uri(await speaker.current_uri())):
                     return True
                 if self.cfg.members:
                     members = [d for m in self.cfg.members if (d := await self.directory.resolve(m)) is not None]
@@ -261,7 +268,9 @@ class Zone:
                 self.session_token = secrets.token_hex(4)
                 url = f"{self.stream_base_url()}{self.stream_path}?s={self.session_token}"
                 mime = "audio/flac" if self.cfg.codec == "flac" else "audio/wav"
+                self._last_start = time.monotonic()
                 await speaker.play_stream(url, title=self.cfg.name, mime=mime)
+                self._last_start = time.monotonic()
                 self.stats["sonos_starts"] += 1
                 self.owned = True
                 self.last_error = None
@@ -270,16 +279,26 @@ class Zone:
                     await self._apply_volume(self.link.volume, self.link.muted)
                 return True
             except Exception as err:  # noqa: BLE001
+                self._last_start = -1000.0
                 self.last_error = f"Sonos starten mislukt: {err}"
                 logger.warning("[%s] %s", self.id, self.last_error)
                 return False
 
-    async def stop_sonos(self) -> None:
-        self.session_id += 1
-        if self.speaker is not None:
-            with contextlib.suppress(Exception):
-                await self.speaker.stop()
-        self.owned = False
+    async def stop_sonos(self, only_idle: bool = False) -> bool:
+        """Let go of the Sonos. With ``only_idle`` not when music started in the meantime."""
+        async with self._sonos_lock:
+            if only_idle and self.stream_active:
+                return False
+            self.session_id += 1
+            # The writer that ends now belongs to an old session and leaves this to us.
+            self.model = None
+            self._last_start = -1000.0
+            if self.speaker is not None:
+                with contextlib.suppress(Exception):
+                    if not only_idle or self._is_our_uri(await self.speaker.current_uri()):
+                        await self.speaker.stop()
+            self.owned = False
+            return True
 
     @property
     def session_writer_running(self) -> bool:
@@ -523,7 +542,9 @@ class Zone:
         """Music is playing but the Sonos has no connection to us: keep trying, unless
         someone picked another source on the Sonos."""
         if (self.model is not None or not self.stream_active or not self.cfg.takeover or self.speaker is None
-                or time.monotonic() - self._last_restart < RESTART_BACKOFF_S):
+                or self._sonos_lock.locked()  # being started right now
+                or time.monotonic() - max(self._last_restart, self._last_start) < RESTART_BACKOFF_S
+                or time.monotonic() - self.last_activity < CONNECT_GRACE_S):
             return
         if self._is_our_uri(await self.speaker.current_uri()):
             logger.warning("[%s] Sonos lost the stream while music is playing, reconnecting", self.id)
@@ -540,7 +561,7 @@ class Zone:
                 if self.link.lead_time_ms != self.lead_time_ms:
                     self.link.set_lead_time(self.lead_time_ms)
                 await self._check_lost_stream()
-                idle_for = time.monotonic() - self.last_activity
+                idle_for = time.monotonic() - max(self.last_activity, self._last_start)
                 model = self.model
                 if model is not None:
                     # Restart before the Sonos reaches the end the WAV header announced,
@@ -556,7 +577,7 @@ class Zone:
                     limit = self.cfg.idle_timeout_s if self.cfg.keep_alive else 15
                     if limit and idle_for > limit:
                         logger.info("[%s] idle for %.0fs, stopping Sonos stream", self.id, idle_for)
-                        await self.stop_sonos()
+                        await self.stop_sonos(only_idle=True)
                         continue
                 if self.cfg.volume_mode == "sonos" and self.session_writer_running:
                     vol, muted = await self.speaker.get_volume()

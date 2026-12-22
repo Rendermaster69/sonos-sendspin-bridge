@@ -320,7 +320,65 @@ $("#save-global").onclick = async () => {
   }
 };
 
+// ---- group guard ---------------------------------------------------------------------------
+
+async function loadGroups() {
+  const box = $("#groups");
+  let data;
+  try {
+    data = await api("GET", "/api/groups");
+  } catch (e) {
+    box.innerHTML = `<p class="error">Groepen ophalen mislukt: ${esc(e.message)}</p>`;
+    return;
+  }
+  if (data.error) {
+    box.innerHTML = `<p class="error">${esc(data.error)}</p>`;
+    return;
+  }
+  const names = Object.fromEntries(data.players.map((p) => [p.id, p.name]));
+  box.innerHTML = data.groups.map((g) => {
+    const guarded = Boolean(g.wanted);
+    const picked = g.wanted || g.members;
+    const missing = picked.filter((m) => !g.members.includes(m));
+    const chip = !guarded ? `<span class="chip">niet bewaakt</span>`
+      : missing.length ? `<span class="chip warn">mist ${esc(missing.map((m) => names[m] || m).join(", "))}</span>`
+        : `<span class="chip ok">compleet</span>`;
+    return `<div data-group="${esc(g.id)}"><div class="zone-head"><h3>${esc(g.name)}</h3><div class="chips">
+        <span class="chip">${g.members.length} speler(s) nu</span>${chip}</div></div>
+      <div class="row">${data.players.map((p) => `<label class="check"><input type="checkbox" value="${esc(p.id)}"
+        ${picked.includes(p.id) ? "checked" : ""}> ${esc(p.name)}</label>`).join(" ")}</div>
+      <div class="row"><button class="primary" data-guard="on">${guarded ? "Opslaan" : "Bewaken"}</button>
+        ${guarded ? `<button data-guard="off">Niet meer bewaken</button>` : ""}</div></div>`;
+  }).join("") || `<p class="help">Geen groepen gevonden in Music Assistant.</p>`;
+}
+
+$("#groups-refresh").onclick = loadGroups;
+$("#groups").onclick = async (ev) => {
+  const btn = ev.target.closest("button[data-guard]");
+  if (!btn) return;
+  const row = btn.closest("[data-group]");
+  const path = `/api/groups/${encodeURIComponent(row.dataset.group)}`;
+  btn.disabled = true;
+  try {
+    if (btn.dataset.guard === "on") {
+      const members = [...row.querySelectorAll("input:checked")].map((i) => i.value);
+      const r = await api("PUT", path, { members });
+      toast(r.restored.length ? `Bewaakt; ${r.restored.length} speler(s) teruggezet` : "Groep wordt bewaakt");
+      if (r.restored.length) await new Promise((done) => setTimeout(done, 2000));
+    } else {
+      await api("DELETE", path);
+      toast("Groep wordt niet meer bewaakt");
+    }
+  } catch (e) {
+    let msg = e.message;
+    try { msg = JSON.parse(msg).error || msg; } catch { /* plain text */ }
+    toast("Fout: " + msg);
+  }
+  loadGroups();
+};
+
 refresh();
+loadGroups();
 loadGlobal();
 loadSpeakers(false);
 setInterval(refresh, 2000);

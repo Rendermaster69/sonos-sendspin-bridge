@@ -66,6 +66,7 @@ class HomeAssistant:
                 "name": attrs.get("friendly_name") or eid,
                 "state": st.get("state"),
                 "music_assistant": "mass_player_type" in attrs or "mass_player_id" in attrs,
+                "player_type": attrs.get("mass_player_type"),
                 "volume_level": attrs.get("volume_level"),
                 "is_volume_muted": attrs.get("is_volume_muted"),
                 "supported_features": int(attrs.get("supported_features") or 0),

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sonos Sendspin Bridge</title>
-<link rel="stylesheet" href="/static/style.css?v=4">
+<link rel="stylesheet" href="/static/style.css?v=5">
 </head>
 <body>
 <header>
@@ -17,6 +17,14 @@
     <p class="help">Elke zone verschijnt in Music Assistant als een Sendspin-speler. Zet die in een groep met je Shield
       en de Sonos speelt synchroon mee. "Extra vertraging": positief speelt de Sonos later, negatief eerder.</p>
     <div class="zones" id="zones"></div>
+  </section>
+
+  <section class="card">
+    <div class="zone-head"><h2>Groepen bewaken</h2><button id="groups-refresh">Vernieuwen</button></div>
+    <p class="help">Music Assistant haalt een speler soms uit een groep en zet hem niet terug. Is een groep leeg, dan
+      gooit Spotify je eruit. De bridge zet de aangevinkte spelers binnen ongeveer een minuut terug zodra de groep
+      niets speelt. Apparaten die uit staan (tv, Shield) blijven uit en komen terug als ze weer aan zijn.</p>
+    <div id="groups"></div>
   </section>
 
   <section class="card">
@@ -59,6 +67,6 @@
   </section>
 </main>
 <div id="toast"></div>
-<script src="/static/app.js?v=4"></script>
+<script src="/static/app.js?v=5"></script>
 </body>
 </html>

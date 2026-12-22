@@ -82,6 +82,22 @@ van je telefoon weg en is geen klokafstemming over wifi nodig. De twee referenti
 klokafwijking van je telefoon weg. Houd het scherm aan; gaat de opname toch onderbroken, meet dan eerst de
 referentie opnieuw.
 
+Bij elke speler staat of hij de track echt krijgt. Een Sonos zonder geluid kun je niet meten; de bridge probeert hem
+eerst zelf opnieuw in de groep te zetten. **Stoppen** zet het geluid en je groepen terug zoals ze waren. Sluit je de
+pagina, dan doet de bridge dat na 5 minuten zelf.
+
+### Groepen bewaken
+
+Music Assistant haalt een speler uit een groep als hij uitgaat of wegvalt, en zet hem niet terug. Op een lege groep kan
+niets spelen: Spotify Connect gooit je er dan uit. Vink in de web-UI onder **Groepen bewaken** aan welke spelers in een
+groep horen. Is de groep stil, dan zet de bridge ontbrekende spelers binnen ongeveer een minuut terug. Spelers die uit
+staan laat hij met rust (toevoegen zou ze aanzetten); die komen terug als ze aan zijn. Hiervoor zijn `HA_URL` en
+`HA_TOKEN` nodig. Wil je een groep blijvend veranderen, pas dan ook hier de vinkjes aan.
+
+### Problemen opsporen
+
+`http://<unraid-ip>:8786/api/logs` toont de laatste 2000 logregels van de bridge.
+
 
 ## Hoe het werkt
 
@@ -118,7 +134,7 @@ Music Assistant ──Sendspin (PCM + tijdstempels)──▶ bridge ──WAV/HT
 | `volume_mode` | sonos | `sonos` (hardware), `software` (samples schalen) of `fixed` |
 | `max_volume` | 100 | Maximaal Sonos-volume bij 100 % in Music Assistant |
 | `keep_alive` | true | Stream tussen nummers openhouden (stil), voor directe start en behoud van de meting |
-| `idle_timeout_s` | 0 | Sonos stoppen na zoveel seconden stilte (0 = nooit) |
+| `idle_timeout_s` | 300 | Sonos loslaten na zoveel seconden zonder muziek (0 = nooit) |
 | `takeover` | true | Sonos automatisch starten als Music Assistant afspeelt |
 | `codec` | wav | `wav` of `flac` (beide lossless) |
 | `sample_rate` | 44100 | 44100 of 48000 |

@@ -129,6 +129,17 @@ async def test_web_api(tmp_path: Path) -> None:
                 assert ("volume_mute", {"entity_id": "media_player.shield", "is_volume_muted": False}) in ha_calls
                 assert ("media_stop", {"entity_id": "media_player.shield"}) in ha_calls
                 assert ("unjoin", {"entity_id": "media_player.test_zone"}) in ha_calls
+
+                async with s.get(base + "/api/groups") as r:
+                    out = await r.json()
+                assert out["groups"] == [] and {p["id"] for p in out["players"]} == {
+                    "media_player.shield", "media_player.test_zone"}
+                async with s.put(base + "/api/groups/media_player.shield", json={"members": []}) as r:
+                    assert r.status == 400
+                async with s.put(base + "/api/groups/media_player.shield", json={"members": ["media_player.test_zone"]}) as r:
+                    assert (await r.json())["restored"] == ["media_player.test_zone"]
+                async with s.delete(base + "/api/groups/media_player.shield") as r:
+                    assert r.status == 200 and bridge.cfg.guard_groups == {}
             finally:
                 await ha_runner.cleanup()
             async with s.get(base + "/media/calibration-48000.wav", headers={"Range": "bytes=1000-"}) as r:

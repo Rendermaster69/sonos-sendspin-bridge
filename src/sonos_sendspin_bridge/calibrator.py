@@ -11,8 +11,10 @@ import asyncio
 import logging
 import re
 import statistics
+import time
 from typing import TYPE_CHECKING, Any
 
+from .groups import group_snapshot, restore_groups
 from .homeassistant import FEATURE_VOLUME_MUTE, FEATURE_VOLUME_SET, HomeAssistant, HomeAssistantError
 from .session import CalibrationRun, PlayerInfo
 
@@ -22,6 +24,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 ZONE_PREFIX = "zone:"
+ABANDONED_S = 300.0  # the phone page checks in every few seconds; gone this long = closed
+SOUND_AFTER_S = 8.0  # a player should have started by then; otherwise join it again
+MAX_REJOINS = 3
 
 
 def _norm(name: str) -> str:
@@ -38,7 +43,22 @@ class Calibrator:
         self._muted: set[str] = set()
         self._started_on: str | None = None
         self._joined: list[str] = []
+        self._groups_before: dict[str, list[str]] = {}
+        """Members of every group before we touched anything, to put them back exactly."""
         self._lock = asyncio.Lock()
+        self._restoring = False
+        self._last_seen = 0.0
+        self._watcher: asyncio.Task | None = None
+        self.sound: dict[str, bool | None] = {}
+        """Per player: does it get the track? None = cannot tell."""
+
+    @property
+    def busy(self) -> bool:
+        return self.run is not None or self._restoring
+
+    def touch(self) -> None:
+        """The phone page is still there."""
+        self._last_seen = time.monotonic()
 
     @property
     def ha(self) -> HomeAssistant:
@@ -108,6 +128,9 @@ class Calibrator:
             logger.info("Calibration start: reference %s, players %s", reference, player_ids)
             self._saved.clear()
             self._muted.clear()
+            self._groups_before = group_snapshot(self.ha_players)
+            self.sound = {}
+            self.touch()
             self.run = CalibrationRun(infos, reference)
             note = None
             if autoplay:
@@ -115,6 +138,7 @@ class Calibrator:
             # Sonos zones in the group: make sure the Sonos is pulling our stream.
             zones = [self.bridge.zones[i.zone_id] for i in infos.values() if i.zone_id in self.bridge.zones]
             await asyncio.gather(*(z.ensure_sonos_playing() for z in zones), return_exceptions=True)
+            self._watcher = asyncio.create_task(self._watch(self.run), name="calibration-watch")
             return {"note": note}
 
     async def _autoplay(self, leader: str, others: list[str], known: dict[str, dict[str, Any]]) -> str | None:
@@ -150,15 +174,82 @@ class Calibrator:
         if self.run is None:
             return
         await self._apply_solo(None)
-        if self._started_on and self.ha.configured:
-            try:
-                await self.ha.call("media_player", "media_stop", {"entity_id": self._started_on})
-                for p in self._joined:
-                    await self.ha.call("media_player", "unjoin", {"entity_id": p})
-            except HomeAssistantError as err:
-                logger.warning("Calibration stop: %s", err)
-        self._started_on, self._joined = None, []
+        leader, joined, before = self._started_on, self._joined, self._groups_before
+        self._started_on, self._joined, self._groups_before = None, [], {}
+        self._restoring = True
         self.run = None
+        self.sound = {}
+        try:
+            if leader and self.ha.configured:
+                await self._try_call("media_stop", leader)
+                for p in joined:
+                    # Together with the leader in one of your own groups: unjoining would take
+                    # it out of that group.
+                    if not any({leader, p} <= {g, *members} for g, members in before.items()):
+                        await self._try_call("unjoin", p)
+                missing = await restore_groups(self.ha, before)
+                for group, lost in missing.items():
+                    logger.warning("Group %s still misses %s (switched off?)", group, ", ".join(lost))
+        except HomeAssistantError as err:
+            logger.warning("Calibration: could not restore the groups: %s", err)
+        finally:
+            self._restoring = False
+
+    async def _try_call(self, service: str, entity: str) -> None:
+        try:
+            await self.ha.call("media_player", service, {"entity_id": entity})
+        except HomeAssistantError as err:
+            logger.warning("Calibration stop: %s %s: %s", service, entity, err)
+
+    # -- watching a run --------------------------------------------------------------------
+
+    async def _watch(self, run: CalibrationRun) -> None:
+        """Checks that every player gets the track, and cleans up when the phone is gone."""
+        rejoins = 0
+        next_rejoin = time.monotonic() + SOUND_AFTER_S
+        while self.run is run:
+            await asyncio.sleep(2.0)
+            if self.run is not run:
+                return
+            try:
+                if time.monotonic() - self._last_seen > ABANDONED_S:
+                    logger.info("Calibration page is gone: stopping and restoring the groups")
+                    await self.stop()
+                    return
+                sound = await self._check_sound(run)
+                if self.run is not run:
+                    return
+                self.sound = sound
+                silent = [p for p, ok in sound.items() if ok is False and p != run.reference
+                          and not p.startswith(ZONE_PREFIX)]
+                if (silent and self._started_on and sound.get(run.reference) and rejoins < MAX_REJOINS
+                        and time.monotonic() > next_rejoin):
+                    # Music Assistant skips players that were not ready yet at the first join.
+                    rejoins += 1
+                    next_rejoin = time.monotonic() + SOUND_AFTER_S
+                    logger.warning("Calibration: no sound on %s, joining again (%d/%d)",
+                                   ", ".join(silent), rejoins, MAX_REJOINS)
+                    async with self._lock:
+                        if self.run is run:
+                            await self.ha.call("media_player", "join", {
+                                "entity_id": run.reference, "group_members": silent})
+            except HomeAssistantError as err:
+                logger.warning("Calibration check: %s", err)
+            except Exception:  # noqa: BLE001 - keep watching: this also does the cleanup
+                logger.exception("Calibration check failed")
+
+    async def _check_sound(self, run: CalibrationRun) -> dict[str, bool | None]:
+        states: dict[str, Any] = {}
+        if self.ha.configured and any(i.zone_id is None for i in run.players.values()):
+            states = {p["entity_id"]: p["state"] for p in await self.ha.media_players()}
+        out: dict[str, bool | None] = {}
+        for pid, info in run.players.items():
+            zone = self.bridge.zones.get(info.zone_id or "")
+            if zone is not None:
+                out[pid] = zone.stream_active
+            else:
+                out[pid] = states[pid] == "playing" if pid in states else None
+        return out
 
     # -- solo ----------------------------------------------------------------------------
 
@@ -277,5 +368,6 @@ class Calibrator:
             "ha_configured": self.ha.configured,
             "ha_error": self.ha_error,
             "track": self.track_url(),
-            "run": self.run.as_dict() if self.run else None,
+            "run": {**self.run.as_dict(), "sound": self.sound,
+                    "age_s": round(time.time() - self.run.started)} if self.run else None,
         }
