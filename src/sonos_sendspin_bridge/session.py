@@ -2,14 +2,18 @@
 
 Model for every matched chirp i of measurement (segment) s:
 
-    arrival_i - onset_i = c_g(s) + drift * onset_i
+    arrival_i - onset_i = T(timeline) + P(player) + e(s) + drift * onset_i
 
 ``onset`` is the chirp's place in the track, ``arrival`` its time in the phone
-recording, ``drift`` the small rate difference between the phone's sample clock
-and Music Assistant's clock, and ``c_g`` when track second 0 would be heard. All
-reference measurements share one ``c`` (you stand on the same spot), which pins
-the drift down; every other measurement gets its own ``c``. A player's offset is
-``c_player - c_reference``: how much later than the reference it is heard.
+recording and ``drift`` the small rate difference between the phone's sample clock
+and Music Assistant's clock. ``P`` is what we want: how much later than the
+reference (P = 0) a player is heard. ``e`` is the millisecond or so by which you
+never stand on exactly the same spot twice.
+
+``T`` is when track second 0 would be heard. It stays the same as long as the
+recording and the track both run on. After an interruption a new timeline starts
+with its own unknown ``T``; any player measured on both sides ties the two
+together, so earlier measurements stay valid.
 """
 
 from __future__ import annotations
@@ -22,6 +26,12 @@ from typing import Any
 import numpy as np
 
 from .calibration import SegmentResult
+
+CHIRP_SIGMA_S = 0.0003  # how precisely one chirp is timed
+SPOT_SIGMA_S = 0.002  # measuring a player again: not exactly the same spot (3 ms per metre)
+REF_SPOT_SIGMA_S = 0.001  # the reference asks for the same spot explicitly
+DRIFT_SIGMA = 100e-6  # sample clocks of phones
+TRACK_JUMP_S = 3.0
 
 
 @dataclass
@@ -91,57 +101,90 @@ class CalibrationRun:
     def remove(self, segment_id: int) -> None:
         self.segments = [s for s in self.segments if s.id != segment_id]
 
-    def _usable(self) -> tuple[str | None, list[Segment]]:
-        """The latest recording with a good reference measurement, and its good segments."""
-        for seg in reversed(self.segments):
-            if seg.player == self.reference and seg.result.ok:
-                rec = seg.recording
-                return rec, [s for s in self.segments if s.recording == rec and s.result.ok]
-        return None, []
+    def _timelines(self) -> tuple[dict[int, tuple[str, int]], list[Segment]]:
+        """The timeline of every good measurement, plus those measurements.
+
+        A new recording is a new timeline, and so is a track that jumped (started again):
+        that moves everything by far more than players ever differ.
+        """
+        good = [s for s in self.segments if s.result.ok]
+        lines: dict[int, tuple[str, int]] = {}
+        last: dict[str, tuple[int, float]] = {}
+        for s in good:
+            c = float(np.median(s.result.arrivals - s.result.onsets))
+            n, before = last.get(s.recording, (0, c))
+            if abs(c - before) > TRACK_JUMP_S:
+                n += 1
+            last[s.recording] = (n, c)
+            lines[s.id] = (s.recording, n)
+        return lines, good
+
+    def _linked(self, lines: dict[int, tuple[str, int]], good: list[Segment]) -> set[tuple[str, int]]:
+        """Timelines tied to the reference, directly or through players they share."""
+        players = {self.reference}
+        linked: set[tuple[str, int]] = set()
+        while True:
+            more = {lines[s.id] for s in good if s.player in players} - linked
+            if not more:
+                return linked
+            linked |= more
+            players |= {s.player for s in good if lines[s.id] in linked}
 
     def plan(self) -> Plan:
         ref = self.players[self.reference]
-        rec, segs = self._usable()
-        if rec is None:
+        lines, good = self._timelines()
+        linked = self._linked(lines, good)
+        if not linked:
             return Plan(False, f"Meet eerst de referentie ({ref.name}).")
-        group: dict[int, int] = {}
-        for s in segs:
-            group[s.id] = 0 if s.player == self.reference else 1 + sum(1 for g in group.values() if g > 0)
-        n_groups = 1 + max(group.values())
+        segs = [s for s in good if lines[s.id] in linked]
+        loose = {s.player for s in good} - {s.player for s in segs}
+
+        t_col = {t: 1 + i for i, t in enumerate(dict.fromkeys(lines[s.id] for s in segs))}
+        others = dict.fromkeys(s.player for s in segs if s.player != self.reference)
+        p_col = {p: 1 + len(t_col) + i for i, p in enumerate(others)}
+        e_col = {s.id: 1 + len(t_col) + len(p_col) + i for i, s in enumerate(segs)}
+        n_cols = 1 + len(t_col) + len(p_col) + len(e_col)
         mid = float(np.mean(np.concatenate([s.result.onsets for s in segs])))
-        xs, ys, owner = [], [], []
+        rows, ys, owner = [], [], []
         for s in segs:
             for a, o in zip(s.result.arrivals, s.result.onsets, strict=True):
-                x = np.zeros(1 + n_groups)
+                x = np.zeros(n_cols)
                 x[0] = o - mid
-                x[1 + group[s.id]] = 1.0
-                xs.append(x)
+                x[t_col[lines[s.id]]] = 1.0
+                if s.player in p_col:
+                    x[p_col[s.player]] = 1.0
+                x[e_col[s.id]] = 1.0
+                rows.append(x)
                 ys.append(a - o)
                 owner.append(s.id)
-        x_mat, y_vec = np.array(xs), np.array(ys)
-        # Drift is only trustworthy when measurements are far apart in time.
-        spread_onsets = float(np.ptp(x_mat[:, 0]))
-        coef, *_ = np.linalg.lstsq(x_mat, y_vec, rcond=None)
-        if spread_onsets < 3.0:
-            coef, *_ = np.linalg.lstsq(x_mat[:, 1:], y_vec, rcond=None)
-            coef = np.concatenate([[0.0], coef])
+        x_mat, y_vec = np.array(rows), np.array(ys)
+        # What we know beforehand: clocks are off by a little, and so are listening spots.
+        prior = np.zeros((1 + len(segs), n_cols))
+        prior[0, 0] = 1 / DRIFT_SIGMA
+        for i, s in enumerate(segs, start=1):
+            prior[i, e_col[s.id]] = 1 / (REF_SPOT_SIGMA_S if s.player == self.reference else SPOT_SIGMA_S)
+        coef, *_ = np.linalg.lstsq(np.vstack([x_mat / CHIRP_SIGMA_S, prior]),
+                                   np.concatenate([y_vec / CHIRP_SIGMA_S, np.zeros(len(prior))]), rcond=None)
         drift = float(coef[0])
-        resid = y_vec - x_mat @ coef
-        c = coef[1:]
+        spread_onsets = float(np.ptp(x_mat[:, 0]))
 
         plan = Plan(True, "", drift_ppm=drift * 1e6)
         ref_segs = [s for s in segs if s.player == self.reference]
-        span = float(np.ptp([s.start_s for s in segs])) if len(segs) > 1 else 0.0
+        span = max(float(np.ptp([s.start_s for s in segs if lines[s.id] == t])) for t in t_col)
         if len(ref_segs) < 2 and span > 45:
             plan.warnings.append(f"Meet tot slot nog een keer {ref.name} op dezelfde plek: dan wordt de "
                                  "klokafwijking van je telefoon exact weggerekend.")
+        if loose:
+            names = ", ".join(self.players[p].name for p in self.players if p in loose)
+            plan.warnings.append(f"Nog niet te vergelijken door een onderbreking: {names}. Meet één speler die voor én "
+                                 f"na de onderbreking gemeten is, bijvoorbeeld {ref.name}.")
         if abs(drift) > 300e-6:
             plan.warnings.append(f"Je telefoon loopt {drift * 1e6:.0f} ppm af: vreemd veel. Begin opnieuw als de "
                                  "uitkomst raar is.")
-        if len(ref_segs) >= 2 and spread_onsets >= 3.0:
+        if len(ref_segs) >= 2 and len(t_col) == 1 and spread_onsets >= 3.0:
             # The shared reference spot is what pins the drift down. Check it against the
             # drift seen inside each measurement on its own: if you moved, they disagree.
-            ids = sorted({o for o in owner})
+            ids = sorted(e_col)
             x_w = np.zeros((len(owner), 1 + len(ids)))
             x_w[:, 0] = x_mat[:, 0]
             for row, o in enumerate(owner):
@@ -161,22 +204,24 @@ class CalibrationRun:
             mine = [s for s in segs if s.player == pid]
             entry: dict[str, Any] = {"name": info.name, "adjustable": info.adjustable,
                                      "current_total_ms": info.total_delay_ms, "measured": bool(mine),
-                                     "reference": pid == self.reference}
+                                     "reference": pid == self.reference, "loose": pid in loose}
+            spread = float(np.ptp([coef[e_col[s.id]] for s in mine])) * 1000 if len(mine) > 1 else None
+            if spread is not None and spread > 10:
+                plan.warnings.append(f"De metingen van {info.name} verschillen {spread:.0f} ms van elkaar. Vergeet de "
+                                     "verkeerde met × of meet nog eens.")
             if pid == self.reference:
                 entry.update(offset_ms=0.0, status="referentie")
             elif mine:
-                weights = np.array([len(s.result.arrivals) for s in mine], dtype=float)
-                offs = np.array([c[group[s.id]] - c[0] for s in mine]) * 1000
-                off = float(np.average(offs, weights=weights))
+                off = float(coef[p_col[pid]]) * 1000
                 entry["offset_ms"] = round(off, 2)
-                entry["spread_ms"] = round(float(np.ptp(offs)), 2) if len(offs) > 1 else None
+                entry["spread_ms"] = None if spread is None else round(spread, 2)
                 if info.adjustable and info.total_delay_ms is not None:
                     entry["new_total_ms"] = round(info.total_delay_ms - off, 2)
                     entry["status"] = "wordt gecorrigeerd"
                 else:
                     entry["status"] = "alleen gemeten: stel dit zelf bij in Music Assistant"
             else:
-                entry["status"] = "niet gemeten"
+                entry["status"] = "nog niet te vergelijken" if pid in loose else "niet gemeten"
             plan.players[pid] = entry
         measured = sum(1 for p in plan.players.values() if p["measured"] and not p["reference"])
         plan.message = (f"{measured} speler(s) vergeleken met {ref.name}." if measured

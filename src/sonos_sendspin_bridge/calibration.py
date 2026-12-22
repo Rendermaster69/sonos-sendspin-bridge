@@ -124,6 +124,8 @@ class SegmentResult:
     expected: int = 0
     level_db: float = 0.0
     spread_ms: float | None = None
+    misfit_ms: list[float] = field(default_factory=list)
+    """Every detection's distance to the nearest chirp of the track, for the log."""
 
     def as_dict(self) -> dict:
         return {
@@ -185,6 +187,9 @@ def analyze_segment(samples: np.ndarray, sample_rate: int, start_s: float,
     expected = len(inside)
     level = float(20 * np.log10(np.median(heights[hit]) / noise)) if len(hit) else 0.0
     res = SegmentResult(False, "", start_s + times[hit], matched_onsets, len(times), expected, level)
+    if len(onsets):
+        j = np.abs((times - c)[:, None] - onsets[None, :]).argmin(axis=1)
+        res.misfit_ms = [round(float(v) * 1000, 1) for v in times - c - onsets[j]]
     if len(hit) >= 2:
         resid = (times[hit] - matched_onsets) - c
         res.spread_ms = float(np.std(resid) * 1000)
@@ -199,3 +204,22 @@ def analyze_segment(samples: np.ndarray, sample_rate: int, start_s: float,
         res.ok = True
         res.message = f"{len(hit)} piepjes herkend, {level:.0f} dB boven de ruis."
     return res
+
+
+def analyze_recording(samples: np.ndarray, sample_rate: int, start_s: float,
+                      onsets: np.ndarray | None = None, window_s: float = 7.0) -> SegmentResult:
+    """Like :func:`analyze_segment`, but a longer recording may contain a bad part.
+
+    When the whole does not fit (a slammed door, a player that corrected itself halfway),
+    the best stretch of ``window_s`` seconds counts, the latest one if several are equal.
+    """
+    whole = analyze_segment(samples, sample_rate, start_s, onsets)
+    size = round(window_s * sample_rate)
+    if whole.ok or len(samples) < size + sample_rate:
+        return whole
+    best = whole
+    for lo in range(0, len(samples) - size + 1, sample_rate):
+        res = analyze_segment(samples[lo : lo + size], sample_rate, start_s + lo / sample_rate, onsets)
+        if res.ok and (not best.ok or len(res.arrivals) >= len(best.arrivals)):
+            best = res
+    return best

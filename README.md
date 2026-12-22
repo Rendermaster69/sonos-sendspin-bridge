@@ -79,8 +79,10 @@ dan op *Apply update*. Je configuratie blijft staan in `/config`.
 Hoe het werkt: je telefoon neemt de hele ronde als één opname op. Omdat de tikken nooit regelmatig zijn, weet de
 bridge bij elke meting precies welk stuk van de track je hoorde. Door die stukken te vergelijken valt de vertraging
 van je telefoon weg en is geen klokafstemming over wifi nodig. De twee referentiemetingen rekenen ook de kleine
-klokafwijking van je telefoon weg. Houd het scherm aan; gaat de opname toch onderbroken, meet dan eerst de
-referentie opnieuw.
+klokafwijking van je telefoon weg. Houd het scherm aan. Wordt de opname toch onderbroken
+(telefoontje, scherm uit, pagina herladen), dan blijven je metingen bewaard: meet één al gemeten speler opnieuw op
+dezelfde plek en ga verder. Herkent de bridge te weinig tikken, dan luistert de pagina vanzelf tot 21 seconden door.
+De knop **Toepassen** zegt op hoeveel Sonos-kamers hij werkt, met erbij welke nog geen bruikbare meting hebben.
 
 Bij elke speler staat of hij de track echt krijgt. Een Sonos zonder geluid kun je niet meten; de bridge probeert hem
 eerst zelf opnieuw in de groep te zetten. **Stoppen** zet het geluid en je groepen terug zoals ze waren. Sluit je de

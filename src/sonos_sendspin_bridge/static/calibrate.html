@@ -24,6 +24,7 @@
     </div>
     <div class="row">
       <button class="primary" id="start">Microfoon aan en starten</button>
+      <button class="primary" id="resume" hidden>Microfoon aan en verdergaan</button>
       <button id="reload">Spelers opnieuw zoeken</button>
     </div>
     <p class="help" id="manual" hidden>Zelf afspelen: speel in Music Assistant <code id="track"></code> af op een groep
@@ -41,6 +42,8 @@
       <li>Ga terug naar <b>dezelfde plek</b> als stap 1 en meet de referentie nog een keer. Dan rekent de bridge
         ook de kleine klokafwijking van je telefoon exact weg.</li>
     </ol>
+    <p class="help">Wordt de opname toch onderbroken, dan blijven je metingen bewaard. De pagina zegt dan welke speler je
+      opnieuw meet om verder te gaan. Zijn de piepjes slecht te horen, dan luistert hij vanzelf wat langer.</p>
     <div class="row"><span class="help">Microfoon</span><meter id="level" min="-80" max="0" low="-60" high="-12" optimum="-30" value="-80"></meter><span class="help" id="level-v"></span></div>
     <p class="error" id="rec-warning"></p>
     <div id="rows"><p class="help">Start eerst bij stap 1.</p></div>
@@ -58,6 +61,6 @@
   </section>
 </main>
 <div id="toast"></div>
-<script src="/static/calibrate.js?v=5"></script>
+<script src="/static/calibrate.js?v=6"></script>
 </body>
 </html>

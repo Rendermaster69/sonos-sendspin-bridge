@@ -18,7 +18,7 @@ import numpy as np
 from aiohttp import web
 
 from .audio import TRACK_SECONDS, calibration_pcm, test_tone, to_wav_bytes, wav_header
-from .calibration import analyze_segment
+from .calibration import analyze_recording
 from .config import BridgeConfig, zone_from_dict
 from .sonos import SonosSpeaker
 
@@ -382,13 +382,21 @@ def build_app(bridge: Bridge) -> web.Application:
         if len(raw) % 4 or len(raw) > 4 * rate * 30:
             raise bad_request(ValueError("Opname heeft een vreemde lengte."))
         samples = np.frombuffer(raw, dtype="<f4")
-        result = await asyncio.to_thread(analyze_segment, samples, rate, start_s)
-        if not result.ok:
+        result = await asyncio.to_thread(analyze_recording, samples, rate, start_s)
+        if cal.run is not run:
+            raise bad_request(ValueError("De kalibratie is intussen gestopt."))
+        # The page listens on when a measurement is not good enough yet; only the last try counts.
+        more = not result.ok and q.get("final", "1") == "0"
+        if not result.ok and not more:
             result.message += await cal.explain_failure(player)
-        logger.info("Calibration segment %s: ok=%s matched=%d found=%d expected=%d level=%.0f dB (%s)", player,
-                    result.ok, len(result.arrivals), result.found, result.expected, result.level_db, result.message)
+        logger.info("Calibration segment %s: ok=%s matched=%d found=%d expected=%d level=%.0f dB, %.0f s of recording "
+                    "%r%s, interruptions: %r, misfit ms: %s (%s)", player, result.ok, len(result.arrivals), result.found,
+                    result.expected, result.level_db, len(samples) / rate, recording[:12], " (listening on)" if more else "",
+                    q.get("interruptions", "-")[:40], result.misfit_ms, result.message)
+        if more:
+            return web.json_response({"segment": result.as_dict(), "more": True, "status": calibration_status()})
         seg = run.add(player, recording, start_s, result)
-        return web.json_response({"segment": seg.as_dict(), "status": calibration_status()})
+        return web.json_response({"segment": seg.as_dict(), "more": False, "status": calibration_status()})
 
     @routes.delete("/api/calibration/segments/{sid:\\d+}")
     async def calibration_forget(request: web.Request) -> web.Response:

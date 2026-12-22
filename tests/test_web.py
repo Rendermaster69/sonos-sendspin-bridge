@@ -116,6 +116,13 @@ async def test_web_api(tmp_path: Path) -> None:
                     async with s.post(f"{base}/api/calibration/segment?{q}", data=sig) as r:
                         out = await r.json()
                         assert r.status == 200 and out["segment"]["ok"], out
+                # Not good enough yet: the page listens on, and nothing is stored.
+                q = f"player=media_player.shield&recording=r1&start=300&rate={RATE}"
+                quiet = bytes(4 * 7 * RATE)
+                for final, more, count in (("0", True, 3), ("1", False, 4)):
+                    async with s.post(f"{base}/api/calibration/segment?{q}&final={final}", data=quiet) as r:
+                        res = await r.json()
+                    assert res["more"] is more and len(res["status"]["run"]["segments"]) == count
                 assert ("volume_mute", {"entity_id": "media_player.shield", "is_volume_muted": True}) in ha_calls
                 plan = out["status"]["run"]["plan"]
                 entry = plan["players"]["media_player.test_zone"]

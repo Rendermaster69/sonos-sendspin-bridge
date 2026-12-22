@@ -12,7 +12,8 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "
 const st = {
   ctx: null, stream: null, fs: 48000, mode: null,
   chunks: [], lastFrame: 0,
-  recording: null, base: null,
+  recording: null, base: null, marks: [], suspect: 0, clockGap: null, interruptions: 0, lastGapMs: 0, micProblem: "",
+  node: null, src: null,
   players: [], status: null, busy: false, wake: null, started: false, results: {},
 };
 
@@ -50,6 +51,8 @@ const ms = (v) => (v === null || v === undefined ? "–" : `${v > 0 ? "+" : ""}$
 function addChunk(frame, data) {
   st.chunks.push({ frame, data });
   st.lastFrame = Math.max(st.lastFrame, frame + data.length);
+  const now = performance.now() / 1000;
+  st.marks.push({ now, d: (frame + data.length) / st.fs - now });
   const keepFrom = st.lastFrame - st.fs * 40;
   while (st.chunks.length && st.chunks[0].frame + st.chunks[0].data.length < keepFrom) st.chunks.shift();
 }
@@ -69,39 +72,102 @@ function extract(startFrame, count) {
 }
 
 // The recording timeline is the audio sample counter. If it stops while real time goes on
-// (screen off, app in the background), older measurements no longer line up.
+// (screen off, a phone call), later measurements no longer line up with earlier ones.
+//
+// Blocks of audio may arrive late because the page is busy; that says nothing about the
+// recording. So look at the least delayed block of the last second, and only believe a
+// shift that is still there a moment later.
+const GAP_S = 0.06;
+const GAP_WINDOW_S = 1.2;
+
 function checkContinuity() {
   if (!st.ctx || !st.started) return;
-  const d = st.lastFrame / st.fs - performance.now() / 1000;
-  if (st.base === null) {
-    st.base = d;
+  if (st.ctx.state !== "running") st.ctx.resume().catch(() => {});
+  const now = performance.now() / 1000;
+  // The page's clock can stand still while the phone sleeps; the wall clock does not.
+  const clockGap = Date.now() / 1000 - now;
+  const slept = st.clockGap !== null && clockGap - st.clockGap > 1.5;
+  st.clockGap = clockGap;
+  if (slept) {
+    interrupted(clockGap);
     return;
   }
-  if (Math.abs(d - st.base) > 0.25) {
-    st.recording = newId();
+  st.marks = st.marks.filter((m) => m.now > now - GAP_WINDOW_S);
+  if (st.marks.length < 8 || st.marks[st.marks.length - 1].now - st.marks[0].now < 0.7 * GAP_WINDOW_S) return;
+  const d = Math.max(...st.marks.map((m) => m.d));
+  if (st.base === null || d > st.base) {
     st.base = d;
-    $("#rec-warning").textContent = "De opname is onderbroken (scherm uit of andere app). Meet de referentie opnieuw " +
-      "voordat je verder gaat.";
+    st.suspect = 0;
+  } else if (st.base - d > GAP_S) {
+    st.suspect += 1;
+    if (st.suspect >= 3) interrupted(st.base - d);
   } else {
-    st.base = 0.98 * st.base + 0.02 * d; // follows slow clock drift
+    st.suspect = 0;
+    st.base += 0.05 * (d - st.base); // follows slow clock drift
+  }
+}
+
+function interrupted(seconds) {
+  st.recording = newId();
+  st.base = null;
+  st.marks = [];
+  st.suspect = 0;
+  st.interruptions += 1;
+  st.lastGapMs = Math.round(seconds * 1000);
+  showNotice();
+}
+
+// Another app can take the microphone away for good; ask for it again.
+async function openMic() {
+  st.stream = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 },
+  });
+  const track = st.stream.getAudioTracks()[0];
+  track.onmute = () => {
+    st.micProblem = "Een andere app gebruikt de microfoon. Sluit die app en kom hier terug.";
+    showNotice();
+  };
+  track.onunmute = () => {
+    st.micProblem = "";
+    showNotice();
+  };
+  track.onended = () => {
+    st.micProblem = "De microfoon is gestopt.";
+    showNotice();
+    reopenMic();
+  };
+}
+
+async function reopenMic() {
+  if (!st.micProblem || document.visibilityState !== "visible") return;
+  if (st.stream.getAudioTracks()[0].readyState === "live") return;
+  try {
+    await openMic();
+    st.src.disconnect();
+    st.src = st.ctx.createMediaStreamSource(st.stream);
+    st.src.connect(st.node);
+    st.micProblem = "";
+    interrupted(0);
+  } catch (e) {
+    st.micProblem = `De microfoon is gestopt (${e.message}). Herlaad de pagina en kies "verdergaan".`;
+    showNotice();
   }
 }
 
 async function startAudio() {
-  st.stream = await navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 },
-  });
+  await openMic();
   const ctx = new AudioContext({ latencyHint: "interactive" });
   st.ctx = ctx;
   st.fs = ctx.sampleRate;
-  const src = ctx.createMediaStreamSource(st.stream);
+  const src = (st.src = ctx.createMediaStreamSource(st.stream));
   const sink = ctx.createGain();
   sink.gain.value = 0;
   sink.connect(ctx.destination);
   try {
-    await ctx.audioWorklet.addModule("/static/recorder-worklet.js?v=5");
+    await ctx.audioWorklet.addModule("/static/recorder-worklet.js?v=6");
     const node = new AudioWorkletNode(ctx, "recorder", { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
     node.port.onmessage = (e) => addChunk(e.data.frame, e.data.data);
+    st.node = node;
     src.connect(node);
     node.connect(sink);
     st.mode = "worklet";
@@ -110,12 +176,13 @@ async function startAudio() {
     const proc = ctx.createScriptProcessor(size, 1, 1);
     proc.onaudioprocess = (e) =>
       addChunk(Math.round(e.playbackTime * ctx.sampleRate) - size, new Float32Array(e.inputBuffer.getChannelData(0)));
+    st.node = proc;
     src.connect(proc);
     proc.connect(sink);
     st.mode = "script";
   }
   await ctx.resume();
-  setInterval(checkContinuity, 500);
+  setInterval(checkContinuity, 250);
   setInterval(showLevel, 250);
 }
 
@@ -157,6 +224,54 @@ async function waitForTiming(player, btn) {
   throw new Error("de timing van deze Sonos werd niet stabiel. Probeer het nog eens.");
 }
 
+class Interrupted extends Error {}
+
+// Waits until the recording has reached ``frame``.
+async function recordUntil(frame, recording, show) {
+  let last = st.lastFrame;
+  let still = 0;
+  while (st.lastFrame < frame) {
+    show(Math.max(0, Math.ceil((frame - st.lastFrame) / st.fs)));
+    await sleep(250);
+    if (recording !== st.recording) throw new Interrupted("De opname werd onderbroken; meet opnieuw.");
+    still = st.lastFrame === last ? still + 1 : 0;
+    last = st.lastFrame;
+    if (still > 16) throw new Error(st.micProblem || "De microfoon levert geen geluid.");
+  }
+}
+
+// Seconds to listen: longer only when the first part was not good enough.
+const LISTEN_S = [7, 14, 21];
+
+async function listen(player, btn) {
+  const startFrame = st.lastFrame;
+  const recording = st.recording;
+  let found = null;
+  for (const seconds of LISTEN_S) {
+    const longer = seconds > LISTEN_S[0];
+    const count = Math.round(seconds * st.fs);
+    await recordUntil(startFrame + count, recording, (left) => {
+      btn.textContent = `${longer ? "Nog even luisteren" : "Luisteren"}… ${left}`;
+    });
+    btn.textContent = "Analyseren…";
+    // An interruption during the last second is only certain a moment later.
+    await sleep(2000);
+    if (recording !== st.recording) throw new Interrupted("De opname werd onderbroken; meet opnieuw.");
+    const rec = extract(startFrame, count);
+    if (rec.missing > count * 0.01) throw new Interrupted("Opname had gaten; probeer opnieuw.");
+    // Nothing at all to hear: listening three times as long will not help.
+    const final = seconds === LISTEN_S[LISTEN_S.length - 1] || (longer && found < 3);
+    const q = new URLSearchParams({
+      player, recording, rate: st.fs, start: (startFrame / st.fs).toFixed(6), final: final ? 1 : 0,
+      interruptions: `${st.interruptions} (last ${st.lastGapMs} ms, ${st.mode})`,
+    });
+    const out = await api("POST", `/api/calibration/segment?${q}`, null, rec.samples.buffer);
+    if (!out.more) return out;
+    found = out.segment.found;
+  }
+  throw new Error("Geen uitkomst; meet nog een keer.");
+}
+
 async function measure(player, btn) {
   const label = btn.textContent;
   try {
@@ -167,21 +282,12 @@ async function measure(player, btn) {
       await sleep(250);
     }
     await waitForTiming(player, btn);
-    const seconds = 7;
-    const startFrame = st.lastFrame;
-    const recording = st.recording;
-    const count = Math.round(seconds * st.fs);
-    for (let t = 0; st.lastFrame < startFrame + count; t += 0.25) {
-      btn.textContent = `Luisteren… ${Math.max(0, Math.ceil(seconds - t))}`;
-      await sleep(250);
-      if (t > seconds + 3) throw new Error("De microfoon levert geen geluid.");
+    try {
+      return await listen(player, btn);
+    } catch (e) {
+      if (!(e instanceof Interrupted)) throw e;
+      return await listen(player, btn); // once more, in the new recording
     }
-    if (recording !== st.recording) throw new Error("De opname werd onderbroken; meet opnieuw.");
-    btn.textContent = "Analyseren…";
-    const rec = extract(startFrame, count);
-    if (rec.missing > count * 0.01) throw new Error("Opname had gaten; probeer opnieuw.");
-    const q = new URLSearchParams({ player, recording, rate: st.fs, start: (startFrame / st.fs).toFixed(6) });
-    return await api("POST", `/api/calibration/segment?${q}`, null, rec.samples.buffer);
   } finally {
     btn.textContent = label;
   }
@@ -223,6 +329,26 @@ function soundInfo(run, pid) {
   return { text: "krijgt geen geluid van Music Assistant. Staat hij aan en in de groep?", block: zone, bad: true };
 }
 
+// After an interruption the earlier measurements stay valid; one player measured on both
+// sides ties the two recordings together.
+function recordingNotice(run) {
+  if (st.micProblem) return st.micProblem;
+  if (!run) return "";
+  const good = run.segments.filter((x) => x.ok);
+  if (!st.started || !good.length) return "";
+  const loose = Object.keys(run.players).filter((p) => run.plan.players[p]?.loose);
+  if (good.some((x) => x.recording === st.recording) && !loose.length) return "";
+  const names = [...new Set(good.map((x) => x.player))].filter((p) => !loose.includes(p)).map((p) => run.players[p].name);
+  if (!names.length) return "";
+  return `De opname is onderbroken geweest. Je metingen zijn bewaard. Meet eerst één van deze opnieuw, op dezelfde plek ` +
+    `als eerst: ${names.join(", ")}. Ga daarna gewoon verder.`;
+}
+
+// Only the notice: a full render would replace the button that shows the progress.
+function showNotice() {
+  $("#rec-warning").textContent = recordingNotice(st.status?.run);
+}
+
 function renderRun() {
   const s = st.status;
   const run = s && s.run;
@@ -230,6 +356,9 @@ function renderRun() {
   $("#state").textContent = !run ? "Geen kalibratie actief"
     : `Kalibratie loopt${run.solo ? ` · alleen ${run.players[run.solo]?.name || ""} hoorbaar` : ""}` +
       (st.started ? ` · opname ${st.mode === "worklet" ? "nauwkeurig" : "eenvoudig"}` : " · microfoon nog uit");
+  $("#resume").hidden = !run || st.started;
+  showNotice();
+  $("#apply").textContent = "Toepassen";
   if (!run) {
     $("#rows").innerHTML = `<p class="help">Start eerst bij stap 1.</p>`;
     $("#plan").innerHTML = `<p class="help">Nog niets gemeten.</p>`;
@@ -242,7 +371,7 @@ function renderRun() {
     const segs = run.segments.filter((x) => x.player === pid);
     const last = segs[segs.length - 1];
     const sound = soundInfo(run, pid);
-    return `<tr><td><b>${esc(p.name)}</b>${pid === run.reference ? " (referentie)" : ""}
+    return `<tr><td style="white-space:normal"><b>${esc(p.name)}</b>${pid === run.reference ? " (referentie)" : ""}
         <span class="${sound.bad ? "error" : "help"}">${esc(sound.text)}</span><br>${describe(last)}
         ${segs.length ? `<span class="help"> · ${segs.length}× gemeten</span> <button data-forget="${last.id}" title="Laatste meting vergeten">×</button>` : ""}</td>
       <td><button class="primary" data-measure="${esc(pid)}" ${st.busy || !st.started || sound.block ? "disabled" : ""}>Meet hier</button></td></tr>`;
@@ -260,13 +389,20 @@ function renderRun() {
     return `<tr><td>${esc(e.name)}</td><td>${e.measured || e.reference ? ms(e.offset_ms) : "–"}</td>
       <td>${e.new_total_ms !== undefined ? `${ms(e.current_total_ms)} → ${ms(e.new_total_ms)}` : "–"}</td><td>${change}</td><td>${esc(e.status)}</td></tr>`;
   }).join("");
+  const zones = order.filter((pid) => run.players[pid].zone_id !== null && pid !== run.reference);
+  const ready = zones.filter((pid) => plan.players[pid].new_total_ms !== undefined);
+  const names = (pids) => pids.map((pid) => run.players[pid].name).join(", ");
+  const left = zones.filter((pid) => !ready.includes(pid));
   $("#plan").innerHTML = `<p>${esc(plan.message)}</p>
+    ${ready.length ? `<p><b>Wordt aangepast:</b> ${esc(names(ready))}</p>` : ""}
+    ${left.length ? `<p class="error">Nog geen bruikbare meting: ${esc(names(left))}. Toepassen maakt deze niet gelijk.</p>` : ""}
     ${plan.warnings.map((w) => `<p class="error">${esc(w)}</p>`).join("")}
     <div style="overflow-x:auto"><table class="plan"><thead><tr><th>Speler</th><th>Te laat</th><th>Vertraging</th><th>Verschil</th><th>Status</th></tr></thead>
     <tbody>${rows}</tbody></table></div>
     <p class="help">"Te laat" = hoeveel later dan de referentie je deze speler hoort, op je luisterplek.
       ${plan.drift_ppm !== null ? `Klokafwijking telefoon: ${plan.drift_ppm} ppm.` : ""}</p>`;
-  $("#apply").disabled = !Object.values(plan.players).some((e) => e.new_total_ms !== undefined);
+  $("#apply").disabled = !ready.length;
+  if (ready.length) $("#apply").textContent = `Toepassen op ${ready.length} van ${zones.length} Sonos-kamers`;
 }
 
 async function refresh() {
@@ -293,24 +429,38 @@ async function loadPlayers() {
 
 // ---- actions -----------------------------------------------------------------------------
 
+async function micOn() {
+  if (st.started) return;
+  if (!window.isSecureContext) throw new Error("Open deze pagina via https (de microfoon werkt alleen dan).");
+  await startAudio();
+  await requestWakeLock();
+  st.started = true;
+  st.recording = newId();
+}
+
+// The page was reloaded (phones do that by themselves too) while a calibration was running.
+async function resume() {
+  $("#start-error").textContent = "";
+  try {
+    await micOn();
+    await refresh();
+    $("#measure").scrollIntoView({ behavior: "smooth" });
+  } catch (e) {
+    $("#start-error").textContent = "Verdergaan mislukt: " + e.message;
+  }
+}
+
 async function begin() {
   $("#start-error").textContent = "";
   const players = [...document.querySelectorAll("input[data-player]:checked")].map((i) => i.dataset.player);
   const reference = document.querySelector("input[name=ref]:checked")?.value;
   try {
     if (!reference) throw new Error("Kies een referentie.");
-    if (!st.started) {
-      if (!window.isSecureContext) throw new Error("Open deze pagina via https (de microfoon werkt alleen dan).");
-      await startAudio();
-      await requestWakeLock();
-      st.started = true;
-      st.recording = newId();
-    }
+    await micOn();
     const out = await api("POST", "/api/calibration/start", { players, reference, autoplay: $("#autoplay").checked });
     st.status = out.status;
     $("#manual").hidden = $("#autoplay").checked && !out.note;
     if (out.note) $("#start-error").textContent = out.note;
-    $("#rec-warning").textContent = "";
     renderRun();
     toast("Gestart. Meet nu de referentie op je luisterplek.");
     $("#measure").scrollIntoView({ behavior: "smooth" });
@@ -320,6 +470,7 @@ async function begin() {
 }
 
 $("#start").onclick = begin;
+$("#resume").onclick = resume;
 $("#reload").onclick = loadPlayers;
 $("#apply").onclick = async () => {
   try {
@@ -376,6 +527,7 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && st.started) {
     requestWakeLock();
     if (st.ctx && st.ctx.state !== "running") st.ctx.resume();
+    reopenMic();
   }
 });
 
