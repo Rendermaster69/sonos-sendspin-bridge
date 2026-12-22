@@ -57,7 +57,7 @@ const GLOBAL_FIELDS = [
   ["ui_password", "Wachtwoord web-UI (gebruiker: admin)", "password"],
   ["unpaired_access", "Music Assistant zonder koppelcode toelaten", "bool"],
   ["log_level", "Logniveau", ["DEBUG", "INFO", "WARNING", "ERROR"]],
-  ["sonos_offset_ms", "Sonos-correctie voor alle zones (ms, via kalibratie)", "number"],
+  ["sonos_offset_ms", "Sonos-correctie als elke Sonos apart speelt (ms, via kalibratie)", "number"],
 ];
 
 function field([key, label, type], value) {
@@ -102,6 +102,7 @@ function zoneCard(z) {
     s.connected ? chip("ok", `MA verbonden${s.server ? ": " + s.server : ""}`) : chip("warn", "wacht op Music Assistant"),
     s.connected ? (s.time_synced ? chip("ok", "tijd gesynchroniseerd") : chip("warn", "tijd synchroniseren…")) : "",
     z.stream_active ? chip("ok", "speelt") : chip("", "stil"),
+    z.follows ? chip("ok", `speelt mee met ${z.follows}`) : "",
     z.sonos_streaming ? chip("ok", "Sonos verbonden") : chip("", "Sonos niet actief"),
     z.sonos_streaming ? (z.measured ? chip("ok", "gemeten") : chip("warn", "meten…")) : "",
     z.lock && z.lock.unavailable ? chip("bad", "positie niet leesbaar") : "",
@@ -125,13 +126,13 @@ function zoneCard(z) {
       <div class="stat"><div class="k">Correcties</div><div class="v">${z.cursor.slips} slips · ${z.cursor.jumps} sprongen · ${z.stats.underruns} tekorten</div></div>
       <div class="stat"><div class="k">Sendspin-poort</div><div class="v">${z.listen_port}</div></div>
     </div>
-    <div class="row delay">
+    ${status.native.enabled ? "" : `<div class="row delay">
       <span>Extra vertraging</span>
       <button data-act="adj" data-ms="-10">−10</button>
       <input type="range" min="-1000" max="1000" step="1" value="${z.extra_delay_ms}" data-act="slider">
       <button data-act="adj" data-ms="10">+10</button>
       <input type="number" step="1" value="${z.extra_delay_ms}" data-act="delay-num"> ms
-    </div>
+    </div>`}
     <div class="row">
       <button data-act="start">Sonos starten</button>
       <button data-act="stop">Sonos stoppen</button>
@@ -151,6 +152,7 @@ function render() {
   $("#meta").innerHTML = `v${esc(status.version)} · ${esc(status.ip)} · modus ${esc(status.connection_mode)}${
     status.ma_url ? ` · <a href="${esc(status.ma_url)}" target="_blank">Music Assistant</a>` : ""
   }`;
+  renderNative(status.native);
   const container = $("#zones");
   if (!status.zones.length) {
     container.innerHTML = `<div class="zone help">Nog geen zones. Voeg hieronder je eerste Sonos toe.</div>`;
@@ -176,12 +178,54 @@ function render() {
     if (!seen.has(el.dataset.zone)) el.remove();
   });
   $("#cal-help").innerHTML = cal
-    ? `Open op je telefoon <a href="${cal}">${cal}</a> (accepteer de certificaatwaarschuwing) en volg de stappen:
-       kies de spelers en een referentie (bijv. je Shield); de bridge start de piepjes zelf via Home Assistant en
-       zet tijdens elke meting de andere spelers stil. Meet de referentie, loop langs alle kamers en verdiepingen,
-       meet de referentie nog eens en klik op Toepassen.`
+    ? `Open op je telefoon <a href="${cal}">${cal}</a> (accepteer de certificaatwaarschuwing),
+       ga zitten waar je luistert en druk op Meten. Je Shield en één Sonos piepen 20 seconden tegelijk, en je telefoon
+       hoort het verschil. Per kamer rondlopen kan ook nog, als tweede manier.`
     : "Zet een HTTPS-poort aan om met je telefoon te kalibreren.";
 }
+
+function renderNative(n) {
+  $("#native-chips").innerHTML = [
+    n.suspended ? chip("warn", "tijdelijk uit tijdens de rondloopmeting") : "",
+    ...n.groups.map((g) => chip("ok", `${[g.leader, ...g.followers].join(" + ")}`)),
+    n.enabled && !n.measured ? chip("warn", "vertraging nog niet gemeten") : "",
+  ].join("");
+  $("#native-delay").hidden = !n.enabled;
+  $("#native-delay").style.display = n.enabled ? "" : "none";
+  if (document.activeElement !== $("#native-on")) $("#native-on").checked = n.enabled;
+  if (!renderNative.busy && ![$("#native-slider"), $("#native-num")].includes(document.activeElement)) {
+    $("#native-slider").value = $("#native-num").value = Math.round(n.delay_ms * 10) / 10;
+  }
+}
+
+async function setNative(body) {
+  try {
+    status.native = await api("POST", "/api/native", body);
+    renderNative.busy = false;
+    $("#native-slider").value = $("#native-num").value = Math.round(status.native.delay_ms * 10) / 10;
+    render();
+  } catch (e) {
+    renderNative.busy = false;
+    toast("Fout: " + e.message);
+  }
+}
+
+$("#native-on").onchange = (ev) => {
+  toast(ev.target.checked ? "Sonos synchroniseren elkaar" : "Elke Sonos speelt weer apart");
+  setNative({ enabled: ev.target.checked });
+};
+$("#native-delay").onclick = (ev) => {
+  const step = ev.target.dataset.native;
+  if (step) setNative({ adjust_ms: Number(step) });
+};
+$("#native-delay").oninput = (ev) => {
+  renderNative.busy = true;
+  clearTimeout(renderNative.timer);
+  const value = ev.target.value;
+  $("#native-slider").value = value;
+  if (ev.target.id === "native-slider") $("#native-num").value = value;
+  renderNative.timer = setTimeout(() => (value === "" ? (renderNative.busy = false) : setNative({ delay_ms: Number(value) })), 250);
+};
 
 async function refresh() {
   try {

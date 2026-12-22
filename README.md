@@ -16,15 +16,14 @@ Draait als één Docker-container (gemaakt voor Unraid), zonder extra hardware.
 - **Automatisch meten, zonder microfoon**: de bridge leest de afspeelpositie van de Sonos rond elke secondetik en
   berekent daaruit de latency en de klokdrift. Die wordt per sample gecorrigeerd (één sample overslaan of herhalen,
   dus geen resampling).
-- **Rondloop-kalibratie met je telefoon, over alle spelers en verdiepingen**: de bridge start via Home Assistant
-  een kalibratietrack op de groep en zet bij elke meting de andere spelers stil. Je telefoon neemt de hele ronde als
-  één opname op, dus zijn eigen vertraging en klok vallen weg. De Sonos-zones worden daarna automatisch gelijkgezet
-  met de referentie (bijv. de Shield).
-- **Extra vertraging per zone**: een schuif van −1000 tot +1000 ms (via de API tot ±5000 ms) om op gehoor bij te
-  stellen.
+- **Sonos houdt zichzelf gelijk**: spelen meerdere Sonos in dezelfde Music Assistant-groep, dan maakt de bridge er
+  vanzelf één Sonos-groep van. In Music Assistant blijven het losse spelers met een eigen volume. Uit te zetten.
+- **Meten vanaf de bank**: je Shield en één Sonos piepen 20 seconden tegelijk, elk met een eigen toon. Je telefoon hoort
+  het verschil en de bridge zet alle Sonos in één keer goed. Rondlopen per kamer kan ook, als tweede manier.
+- **Vertraging bijstellen op gehoor**: één schuif voor alle Sonos samen, of per zone als elke Sonos apart speelt.
 - **Lage vertraging**: de Sonos krijgt een vaste, instelbare buffer (standaard 1,5 s). Dat is lager dan bij
   gewone UPnP-streaming en blijft zo, omdat de stream tussen nummers openblijft.
-- **Sonos-groepen**: laat meerdere Sonos-kamers natively meespelen met één zone (`members`).
+- **Vaste Sonos-groepen**: laat extra Sonos-kamers altijd meespelen met één zone (`members`).
 - **Volume**: via de Sonos-hardware (met een maximum), in software, of vast.
 - **Line-in (aux / microfoon met preamp)**: speel de line-in van een Sonos af op andere kamers, als omroep. Gaat via
   Sonos zelf.
@@ -59,9 +58,37 @@ dan op *Apply update*. Je configuratie blijft staan in `/config`.
    Sendspin-speler.
 2. Speel iets af. De Sonos start vanzelf, en de status toont "gemeten" zodra de meting rond is (meestal binnen
    10–20 seconden).
-3. Hoor je nog een verschil, stel dan per zone **Extra vertraging** bij, of kalibreer met je telefoon.
+3. Hoor je nog een verschil, meet dan vanaf de bank met je telefoon, of verschuif **Vertraging van alle Sonos**.
 
-### Kalibreren met je telefoon (alle spelers, alle verdiepingen)
+### Sonos onderling gelijk
+
+Zitten meerdere Sonos-zones in dezelfde Music Assistant-groep, dan haalt één Sonos de stream op en sluiten de andere zich
+in Sonos bij hem aan. Haal je een zone uit de groep, dan speelt die weer apart. Er is dan één vertraging: alle Sonos samen
+tegenover de andere spelers.
+
+- Komt er tijdens het spelen een kamer bij, dan kan het geluid in die kamer even wegvallen.
+- Kiest iemand in de Sonos-app iets anders in een kamer, dan laat de bridge die kamer met rust tot de volgende start.
+- Zones met `volume_mode: software` of met eigen `members` doen niet mee en spelen apart.
+- Met de schakelaar **Sonos onderling laten synchroniseren** in de web-UI ga je terug naar elke Sonos apart, met een eigen
+  vertraging per zone.
+
+### Meten vanaf de bank
+
+1. Vul `HA_URL` en `HA_TOKEN` in (Home Assistant met de Music Assistant-integratie). Daarmee start de bridge de piepjes.
+2. Open op je telefoon `https://<unraid-ip>:8787/calibrate` en accepteer de certificaatwaarschuwing (zelf ondertekend,
+   nodig voor de microfoon).
+3. Ga zitten waar je luistert, kies je Shield en de Sonos in die kamer, en druk op **Meten**. Andere Sonos-kamers zijn
+   zolang stil.
+4. Druk op **Toepassen en controleren**. De bridge meet daarna nog een keer. Sluit af met **Klaar**: dat zet het geluid en
+   je groepen terug.
+
+De bridge vergelijkt steeds piepjes die vlak na elkaar klinken. De vertraging en de klok van je telefoon tellen daardoor
+niet mee, en stukjes die de telefoon van de opname laat vallen ook niet. Hoort hij één speler te zacht, dan zegt hij welke.
+
+### Tweede manier: rondlopen (alle spelers, alle verdiepingen)
+
+Tijdens deze meting speelt elke Sonos apart. Staat de Sonos-groep aan, dan wordt het midden van de uitkomsten de
+vertraging van alle Sonos samen.
 
 1. Vul `HA_URL` en `HA_TOKEN` in (Home Assistant met de Music Assistant-integratie): dan vindt de bridge alle
    spelers en start hij de kalibratie zelf. Zonder Home Assistant speel je
@@ -82,6 +109,8 @@ van je telefoon weg en is geen klokafstemming over wifi nodig. De twee referenti
 klokafwijking van je telefoon weg. Houd het scherm aan. Wordt de opname toch onderbroken
 (telefoontje, scherm uit, pagina herladen), dan blijven je metingen bewaard: meet één al gemeten speler opnieuw op
 dezelfde plek en ga verder. Herkent de bridge te weinig tikken, dan luistert de pagina vanzelf tot 21 seconden door.
+Mist de telefoon stukjes van de opname, dan rekent de bridge die waar mogelijk terug en waarschuwt anders. Een Sonos die meer
+dan 60 ms van de andere afwijkt, past hij niet toe: die meet je opnieuw.
 De knop **Toepassen** zegt op hoeveel Sonos-kamers hij werkt, met erbij welke nog geen bruikbare meting hebben.
 
 Bij elke speler staat of hij de track echt krijgt. Een Sonos zonder geluid kun je niet meten; de bridge probeert hem
@@ -128,7 +157,7 @@ Music Assistant ──Sendspin (PCM + tijdstempels)──▶ bridge ──WAV/HT
 | `speaker` | – | Sonos-kamer of IP die de stream speelt (groepscoördinator) |
 | `name` | `<speaker> (Sonos bridge)` | Naam in Music Assistant |
 | `members` | `[]` | Extra Sonos-kamers die natively meespelen |
-| `extra_delay_ms` | 0 | Eigen bijstelling: + = Sonos later, − = eerder |
+| `extra_delay_ms` | 0 | Eigen bijstelling als elke Sonos apart speelt: + = Sonos later, − = eerder |
 | `prefill_ms` | 1500 | Buffer in de Sonos. Lager = minder vertraging, hoger = minder haperingen (ZP100: 1000–2000) |
 | `startup_latency_ms` | 600 | Eerste schatting, tot de meting rond is |
 | `lead_margin_ms` | 400 | Extra marge die aan Music Assistant gevraagd wordt |

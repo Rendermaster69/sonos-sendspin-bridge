@@ -32,6 +32,7 @@ SPOT_SIGMA_S = 0.002  # measuring a player again: not exactly the same spot (3 m
 REF_SPOT_SIGMA_S = 0.001  # the reference asks for the same spot explicitly
 DRIFT_SIGMA = 100e-6  # sample clocks of phones
 TRACK_JUMP_S = 3.0
+SIBLING_LIMIT_MS = 60.0  # Sonos rooms differ a few ms, plus how far away you stand
 
 
 @dataclass
@@ -178,6 +179,9 @@ class CalibrationRun:
             names = ", ".join(self.players[p].name for p in self.players if p in loose)
             plan.warnings.append(f"Nog niet te vergelijken door een onderbreking: {names}. Meet één speler die voor én "
                                  f"na de onderbreking gemeten is, bijvoorbeeld {ref.name}.")
+        if any(s.result.unnoticed_ms for s in segs):
+            plan.warnings.append("Je telefoon laat stukjes van de opname vallen zonder dat de pagina het merkt. Kamers "
+                                 "kunnen daardoor 40 ms of meer verkeerd uitkomen. Meet liever vanaf de bank.")
         if abs(drift) > 300e-6:
             plan.warnings.append(f"Je telefoon loopt {drift * 1e6:.0f} ppm af: vreemd veel. Begin opnieuw als de "
                                  "uitkomst raar is.")
@@ -223,6 +227,18 @@ class CalibrationRun:
             else:
                 entry["status"] = "nog niet te vergelijken" if pid in loose else "niet gemeten"
             plan.players[pid] = entry
+        # Three or more Sonos rooms: one that is far off from the others was measured wrong.
+        totals = {pid: e["new_total_ms"] for pid, e in plan.players.items() if "new_total_ms" in e}
+        if len(totals) >= 3:
+            middle = float(np.median(list(totals.values())))
+            for pid, total in totals.items():
+                if abs(total - middle) > SIBLING_LIMIT_MS:
+                    entry = plan.players[pid]
+                    del entry["new_total_ms"]
+                    entry["status"] = f"wijkt {abs(total - middle):.0f} ms af van de andere Sonos: meet opnieuw"
+        elif len(totals) == 2 and float(np.ptp(list(totals.values()))) > SIBLING_LIMIT_MS:
+            plan.warnings.append(f"De twee Sonos liggen {float(np.ptp(list(totals.values()))):.0f} ms uit elkaar. Dat is "
+                                 "onwaarschijnlijk veel: meet ze allebei nog een keer.")
         measured = sum(1 for p in plan.players.values() if p["measured"] and not p["reference"])
         plan.message = (f"{measured} speler(s) vergeleken met {ref.name}." if measured
                         else "Referentie gemeten. Meet nu de andere spelers.")

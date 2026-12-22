@@ -11,6 +11,7 @@ from aiohttp import ClientSession
 
 from sonos_sendspin_bridge.app import Bridge
 from aiohttp import web
+from test_bench import couch
 from test_measure_calibration import RATE, record
 
 AUTH = {"Authorization": "Basic " + base64.b64encode(b"admin:geheim").decode()}
@@ -136,6 +137,37 @@ async def test_web_api(tmp_path: Path) -> None:
                 assert ("volume_mute", {"entity_id": "media_player.shield", "is_volume_muted": False}) in ha_calls
                 assert ("media_stop", {"entity_id": "media_player.shield"}) in ha_calls
                 assert ("unjoin", {"entity_id": "media_player.test_zone"}) in ha_calls
+
+                # From the couch: the reference and one Sonos at once.
+                zone = bridge.zones[zone_id]
+                before = zone.total_delay_ms
+                async with s.post(base + "/api/calibration/bench/apply") as r:
+                    assert r.status == 400
+                async with s.post(base + "/api/calibration/start", json={
+                        "players": ["media_player.shield", "media_player.test_zone"],
+                        "reference": "media_player.shield", "mode": "bench"}) as r:
+                    st = (await r.json())["status"]
+                    assert st["mode"] == "bench" and st["zones"][0]["beeps"] is False
+                assert zone.pattern is not None
+                sig = couch(-80.0, seed=3).astype("<f4").tobytes()
+                async with s.post(f"{base}/api/calibration/bench?rate={RATE}", data=sig) as r:
+                    out = await r.json()
+                    assert out["ok"] and abs(out["offset_ms"] + 80) < 0.3, out
+                async with s.post(base + "/api/calibration/bench/apply") as r:
+                    assert r.status == 200
+                assert abs(zone.total_delay_ms - before - 80) < 0.3 and bridge.cfg.native_delay_ms is not None
+                async with s.post(base + "/api/calibration/stop") as r:
+                    assert (await r.json())["run"] is None
+                assert zone.pattern is None
+
+                async with s.post(base + "/api/native", json={"delay_ms": -450}) as r:
+                    assert (await r.json())["delay_ms"] == -450 and zone.total_delay_ms == -450
+                async with s.post(base + "/api/native", json={"adjust_ms": "x"}) as r:
+                    assert r.status == 400
+                async with s.post(base + "/api/native", json={"enabled": False}) as r:
+                    assert (await r.json())["enabled"] is False
+                async with s.get(base + "/api/status") as r:
+                    assert (await r.json())["native"]["delay_ms"] == -450
 
                 async with s.get(base + "/api/groups") as r:
                     out = await r.json()

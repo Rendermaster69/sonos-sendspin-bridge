@@ -14,6 +14,7 @@ from . import __version__
 from .config import BridgeConfig, ZoneConfig, load_config, save_config
 from .calibrator import Calibrator
 from .groups import GroupGuard
+from .native import NativeGroups
 from .sonos import SonosDirectory
 from .tls import ssl_context
 from .zone import Zone
@@ -41,6 +42,7 @@ class Bridge:
         self.version = __version__
         self.calibrator = Calibrator(self)
         self.groups = GroupGuard(self)
+        self.native = NativeGroups(self)
 
     # -- addresses -------------------------------------------------------------------
 
@@ -70,6 +72,7 @@ class Bridge:
             listen_port=self.listen_port_for(index, zc),
             unpaired_access=self.cfg.unpaired_access,
             sonos_offset_ms=lambda: self.cfg.sonos_offset_ms,
+            native=self.native,
         )
 
     async def start_zones(self) -> None:
@@ -90,11 +93,13 @@ class Bridge:
             for zone_id in list(self.zones):
                 if only is not None and zone_id != only:
                     continue
+                await self.native.release(self.zones[zone_id])
                 zone = self.zones.pop(zone_id)
                 with contextlib.suppress(Exception):
                     if zone.owned and not zone.cfg.keep_alive:
                         await zone.stop_sonos()
                 await zone.stop()
+        self.native.request()
 
     async def restart_zones(self) -> None:
         await self.stop_zones()
@@ -128,10 +133,12 @@ class Bridge:
                 logger.warning("HTTPS disabled: %s", err)
         await self.start_zones()
         self.groups.start()
+        self.native.start()
 
     async def stop(self) -> None:
         await self.groups.stop()
         await self.calibrator.stop()
+        await self.native.stop()
         await self.stop_zones()
         for runner in self._runners:
             await runner.cleanup()

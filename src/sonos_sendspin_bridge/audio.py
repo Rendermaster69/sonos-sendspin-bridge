@@ -76,10 +76,9 @@ def chirp(sample_rate: int, duration_s: float, f_start: float, f_end: float) -> 
 
 
 # Two chirps that are easy to tell apart with a matched filter (crosstalk < 8 %).
-# Chirp A is the reference: it is in the calibration track that Music Assistant
-# plays on the reference player (e.g. the Shield). Chirp B is what every Sonos
-# zone plays during a calibration, each zone on its own random schedule, so a
-# phone can tell the zones apart by when their chirps arrive.
+# Chirp A is in the calibration track that Music Assistant plays on every player.
+# Chirp B (the same, downwards) is what the Sonos plays instead during a bench
+# measurement, so a phone hears both players at once and can tell them apart.
 CHIRP_A = (900.0, 5200.0, 0.04)
 TRACK_SEED = 20261218
 TRACK_SECONDS = 1500
@@ -89,6 +88,11 @@ TRACK_SECONDS = 1500
 def chirp_a(sample_rate: int) -> np.ndarray:
     f0, f1, seconds = CHIRP_A
     return chirp(sample_rate, seconds, f0, f1)
+
+
+def chirp_b(sample_rate: int) -> np.ndarray:
+    f0, f1, seconds = CHIRP_A
+    return chirp(sample_rate, seconds, f1, f0)
 
 
 def jittered_intervals(rng: np.random.Generator, count: int) -> np.ndarray:
@@ -103,6 +107,30 @@ def calibration_onsets_s(seconds: int = TRACK_SECONDS) -> np.ndarray:
     rng = np.random.default_rng(TRACK_SEED)
     times = 2.0 + np.concatenate([[0.0], np.cumsum(jittered_intervals(rng, int(seconds) + 2))])
     return times[times < seconds - 0.5]
+
+
+@lru_cache(maxsize=4)
+def bench_onsets_s(seconds: int = TRACK_SECONDS) -> np.ndarray:
+    """Where the Sonos beeps come in a bench measurement: between those of the track, with
+    a jitter of their own, so the two rarely sound at once."""
+    a = calibration_onsets_s(seconds)
+    rng = np.random.default_rng(TRACK_SEED + 1)
+    return (a[:-1] + a[1:]) / 2 + rng.uniform(-0.1, 0.1, len(a) - 1)
+
+
+def pattern_pcm(sample_rate: int, start_s: float, count: int, amplitude: float = 0.5) -> np.ndarray:
+    """``count`` int16 mono samples of the Sonos beeps from track second ``start_s``."""
+    out = np.zeros(count, dtype=np.float32)
+    b = chirp_b(sample_rate) * amplitude
+    onsets = bench_onsets_s()
+    first = np.searchsorted(onsets, start_s - len(b) / sample_rate - 0.001)
+    last = np.searchsorted(onsets, start_s + count / sample_rate)
+    for t in onsets[first:last]:
+        pos = round((t - start_s) * sample_rate)
+        lo, hi = max(0, pos), min(count, pos + len(b))
+        if hi > lo:
+            out[lo:hi] += b[lo - pos : hi - pos]
+    return np.clip(out * 32767, -32768, 32767).astype(np.int16)
 
 
 def calibration_pcm(sample_rate: int, start: int, count: int, seconds: int = TRACK_SECONDS,

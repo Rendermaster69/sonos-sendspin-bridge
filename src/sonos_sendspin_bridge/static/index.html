@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sonos Sendspin Bridge</title>
-<link rel="stylesheet" href="/static/style.css?v=5">
+<link rel="stylesheet" href="/static/style.css?v=6">
 </head>
 <body>
 <header>
@@ -15,8 +15,24 @@
   <section>
     <div class="zone-head"><h2>Zones</h2><button id="refresh">Vernieuwen</button></div>
     <p class="help">Elke zone verschijnt in Music Assistant als een Sendspin-speler. Zet die in een groep met je Shield
-      en de Sonos speelt synchroon mee. "Extra vertraging": positief speelt de Sonos later, negatief eerder.</p>
+      en de Sonos speelt synchroon mee. Vertraging: positief speelt de Sonos later, negatief eerder.</p>
     <div class="zones" id="zones"></div>
+  </section>
+
+  <section class="card" id="native">
+    <div class="zone-head"><h2>Sonos onderling gelijk</h2><div class="chips" id="native-chips"></div></div>
+    <p class="help">Spelen meerdere Sonos in dezelfde Music Assistant-groep, dan maakt de bridge er vanzelf één Sonos-groep van.
+      Sonos houdt ze dan zelf gelijk. In Music Assistant blijven het losse spelers met een eigen volume. Er blijft één
+      vertraging over: alle Sonos samen tegenover de rest. Komt er tijdens het spelen een kamer bij, dan kan die kamer
+      even wegvallen.</p>
+    <div class="row"><label class="check"><input type="checkbox" id="native-on"> Sonos onderling laten synchroniseren</label></div>
+    <div class="row delay" id="native-delay">
+      <span>Vertraging van alle Sonos</span>
+      <button data-native="-10">−10</button>
+      <input type="range" min="-1500" max="1000" step="1" id="native-slider">
+      <button data-native="10">+10</button>
+      <input type="number" step="1" id="native-num"> ms
+    </div>
   </section>
 
   <section class="card">
@@ -67,6 +83,6 @@
   </section>
 </main>
 <div id="toast"></div>
-<script src="/static/app.js?v=5"></script>
+<script src="/static/app.js?v=6"></script>
 </body>
 </html>

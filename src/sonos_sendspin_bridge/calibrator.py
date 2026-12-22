@@ -14,12 +14,14 @@ import statistics
 import time
 from typing import TYPE_CHECKING, Any
 
+from .calibration import PairResult
 from .groups import group_snapshot, restore_groups
 from .homeassistant import FEATURE_VOLUME_MUTE, FEATURE_VOLUME_SET, HomeAssistant, HomeAssistantError
 from .session import CalibrationRun, PlayerInfo
 
 if TYPE_CHECKING:
     from .app import Bridge
+    from .zone import Zone
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +53,10 @@ class Calibrator:
         self._watcher: asyncio.Task | None = None
         self.sound: dict[str, bool | None] = {}
         """Per player: does it get the track? None = cannot tell."""
+        self.mode = "walk"
+        """walk = one player at a time, room by room; bench = the reference and one Sonos at once."""
+        self.bench_result: PairResult | None = None
+        self._bench_total = 0.0
 
     @property
     def busy(self) -> bool:
@@ -110,7 +116,8 @@ class Calibrator:
 
     # -- start / stop --------------------------------------------------------------------
 
-    async def start(self, player_ids: list[str], reference: str, autoplay: bool = True) -> dict[str, Any]:
+    async def start(self, player_ids: list[str], reference: str, autoplay: bool = True,
+                    mode: str = "walk") -> dict[str, Any]:
         async with self._lock:
             await self._stop_locked()
             player_ids = [p for p in dict.fromkeys(player_ids) if p]
@@ -124,8 +131,17 @@ class Calibrator:
                 raise ValueError(f"Onbekende speler(s): {', '.join(missing)}")
             if reference not in player_ids:
                 player_ids = [reference, *player_ids]
+            if mode == "bench":
+                sonos = [p for p in player_ids if known[p]["zone_id"]]
+                if known[reference]["zone_id"] or len(sonos) != 1 or len(player_ids) != 2:
+                    raise ValueError("Kies één Sonos en één andere speler als referentie.")
+            self.mode, self.bench_result = mode, None
+            # Room by room every Sonos needs a timing of its own; on the bench they stay together.
+            await self.bridge.native.set_suspended(mode == "walk")
             infos = {pid: self._info(known[pid]) for pid in player_ids}
-            logger.info("Calibration start: reference %s, players %s", reference, player_ids)
+            logger.info("Calibration start (%s): reference %s, players %s", mode, reference, player_ids)
+            for zone in self.bridge.zones.values():
+                zone.set_pattern(mode == "bench")
             self._saved.clear()
             self._muted.clear()
             self._groups_before = group_snapshot(self.ha_players)
@@ -137,7 +153,10 @@ class Calibrator:
                 note = await self._autoplay(reference, [p for p in player_ids if p != reference], known)
             # Sonos zones in the group: make sure the Sonos is pulling our stream.
             zones = [self.bridge.zones[i.zone_id] for i in infos.values() if i.zone_id in self.bridge.zones]
-            await asyncio.gather(*(z.ensure_sonos_playing() for z in zones), return_exceptions=True)
+            if mode == "walk":
+                await asyncio.gather(*(z.ensure_sonos_playing() for z in zones), return_exceptions=True)
+            else:
+                self.bridge.native.request()
             self._watcher = asyncio.create_task(self._watch(self.run), name="calibration-watch")
             return {"note": note}
 
@@ -174,6 +193,9 @@ class Calibrator:
         if self.run is None:
             return
         await self._apply_solo(None)
+        for zone in self.bridge.zones.values():
+            zone.set_pattern(False)
+        await self._mute_other_rooms(None)
         leader, joined, before = self._started_on, self._joined, self._groups_before
         self._started_on, self._joined, self._groups_before = None, [], {}
         self._restoring = True
@@ -194,6 +216,17 @@ class Calibrator:
             logger.warning("Calibration: could not restore the groups: %s", err)
         finally:
             self._restoring = False
+            await self.bridge.native.set_suspended(False)
+
+    async def _mute_other_rooms(self, listen: str | None) -> None:
+        """On the bench only one Sonos room may sound. None = all back to normal."""
+        async def one(zid: str, zone: Zone) -> None:
+            try:
+                await zone.set_room_mute(listen is not None and zid != listen and zone.stream_active)
+            except Exception as err:  # noqa: BLE001
+                logger.warning("Calibration: could not (un)mute %s: %s", zid, err)
+
+        await asyncio.gather(*(one(zid, z) for zid, z in self.bridge.zones.items()))
 
     async def _try_call(self, service: str, entity: str) -> None:
         try:
@@ -220,6 +253,8 @@ class Calibrator:
                 if self.run is not run:
                     return
                 self.sound = sound
+                if self.mode == "bench":
+                    await self._mute_other_rooms(self.bench_zone_id)
                 silent = [p for p, ok in sound.items() if ok is False and p != run.reference
                           and not p.startswith(ZONE_PREFIX)]
                 if (silent and self._started_on and sound.get(run.reference) and rejoins < MAX_REJOINS
@@ -328,6 +363,41 @@ class Calibrator:
                 return f" Volgens Home Assistant speelt deze speler niet (status: {state})."
         return ""
 
+    # -- bench: two players at once ----------------------------------------------------------
+
+    @property
+    def bench_zone_id(self) -> str | None:
+        if self.run is None or self.mode != "bench":
+            return None
+        return next((i.zone_id for i in self.run.players.values() if i.zone_id), None)
+
+    def _bench_zone(self) -> Zone:
+        zone = self.bridge.zones.get(self.bench_zone_id or "")
+        if zone is None:
+            raise ValueError("Er loopt geen meting vanaf de bank.")
+        return zone
+
+    def bench_measured(self, result: PairResult, total_ms: float) -> None:
+        """Remember a measurement and the delay that was in use while it was recorded."""
+        self.bench_result, self._bench_total = result, total_ms
+
+    def apply_bench(self) -> dict[str, Any]:
+        zone, result = self._bench_zone(), self.bench_result
+        if result is None or not result.ok or result.offset_ms is None:
+            raise ValueError("Er is nog geen bruikbare meting.")
+        self.bench_result = None  # describes the old delay: never apply it twice
+        total = max(-5000.0, min(5000.0, self._bench_total - result.offset_ms))
+        if self.bridge.native.enabled:
+            self.bridge.native.set_delay(total)
+        else:
+            zone.set_extra_delay(round(total - self.bridge.cfg.sonos_offset_ms, 2))
+            zone.cfg.calibrated = True
+        zone.snap()
+        logger.info("Bench calibration applied: %s %.1f -> %.1f ms", zone.id if not self.bridge.native.enabled
+                    else "all Sonos", self._bench_total, total)
+        self.bridge.save()
+        return {"old_ms": round(self._bench_total, 1), "new_ms": round(total, 1)}
+
     # -- apply -----------------------------------------------------------------------------
 
     def apply(self) -> dict[str, Any]:
@@ -349,6 +419,8 @@ class Calibrator:
                    if z.cfg.calibrated or z.cfg.extra_delay_ms != 0 or zid == ref_zone}
         targets.update(measured)
         cfg.sonos_offset_ms = round(max(-5000.0, min(5000.0, statistics.median(targets.values()))), 2)
+        if cfg.native_groups:
+            self.bridge.native.set_delay(cfg.sonos_offset_ms)  # Sonos in one group share one delay
         for zid, total in targets.items():
             zone = self.bridge.zones[zid]
             zone.set_extra_delay(round(total - cfg.sonos_offset_ms, 2))
@@ -368,6 +440,8 @@ class Calibrator:
             "ha_configured": self.ha.configured,
             "ha_error": self.ha_error,
             "track": self.track_url(),
+            "mode": self.mode,
+            "native": self.bridge.native.status(),
             "run": {**self.run.as_dict(), "sound": self.sound,
                     "age_s": round(time.time() - self.run.started)} if self.run else None,
         }

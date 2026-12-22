@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Kalibreren – Sonos Sendspin Bridge</title>
-<link rel="stylesheet" href="/static/style.css?v=4">
+<link rel="stylesheet" href="/static/style.css?v=6">
 </head>
 <body>
 <header>
@@ -12,7 +12,30 @@
   <span class="meta" id="state">Nog niet gestart</span>
 </header>
 <main>
-  <section class="card" id="setup">
+  <section class="card" id="bench">
+    <h2>Meten vanaf de bank</h2>
+    <p class="help">Ga zitten waar je luistert. De referentie (je tv / Shield) en één Sonos piepen 20 seconden tegelijk, elk
+      met een eigen toon. Je telefoon hoort het verschil. Je hoeft niet te lopen en niets op te meten.</p>
+    <div class="row">
+      <label>Referentie <select id="bench-ref"></select></label>
+      <label>Sonos <select id="bench-zone"></select></label>
+    </div>
+    <div class="row">
+      <button class="primary" id="bench-go">Meten</button>
+      <button id="bench-stop" hidden>Klaar</button>
+      <span class="help">Microfoon</span><meter class="level" min="-80" max="0" low="-60" high="-12" optimum="-30" value="-80"></meter>
+    </div>
+    <p id="bench-progress" aria-live="polite"></p>
+    <p class="error" id="bench-error"></p>
+    <div id="bench-result"></div>
+    <p class="help" id="bench-scope"></p>
+  </section>
+
+  <details class="card" id="walk">
+  <summary>Tweede manier: rondlopen en elke kamer apart meten</summary>
+  <p class="help">Alleen nodig als elke Sonos zijn eigen vertraging moet krijgen. Tijdens deze meting speelt elke Sonos
+    apart, ook als ze normaal samen één Sonos-groep zijn.</p>
+  <section id="setup">
     <h2>1. Spelers kiezen</h2>
     <p class="help">Kies de spelers die samen in sync moeten spelen, en welke de maat aangeeft (de referentie,
       meestal je TV / Shield). De bridge start zelf de kalibratie op die groep: alle spelers tikken tegelijk, en
@@ -32,7 +55,7 @@
     <p class="error" id="start-error"></p>
   </section>
 
-  <section class="card" id="measure">
+  <section id="measure">
     <h2>2. Meten</h2>
     <p class="help">Houd deze pagina open en het scherm aan: je telefoon neemt de hele ronde door op. Zo valt de
       vertraging van je telefoon weg en hoeft er geen klok gelijkgezet te worden.</p>
@@ -44,12 +67,12 @@
     </ol>
     <p class="help">Wordt de opname toch onderbroken, dan blijven je metingen bewaard. De pagina zegt dan welke speler je
       opnieuw meet om verder te gaan. Zijn de piepjes slecht te horen, dan luistert hij vanzelf wat langer.</p>
-    <div class="row"><span class="help">Microfoon</span><meter id="level" min="-80" max="0" low="-60" high="-12" optimum="-30" value="-80"></meter><span class="help" id="level-v"></span></div>
+    <div class="row"><span class="help">Microfoon</span><meter class="level" min="-80" max="0" low="-60" high="-12" optimum="-30" value="-80"></meter><span class="help" id="level-v"></span></div>
     <p class="error" id="rec-warning"></p>
     <div id="rows"><p class="help">Start eerst bij stap 1.</p></div>
   </section>
 
-  <section class="card">
+  <section>
     <h2>3. Toepassen</h2>
     <div id="plan"><p class="help">Nog niets gemeten.</p></div>
     <div class="row">
@@ -59,8 +82,9 @@
     <p class="help">Na toepassen kun je meteen een controlerondje meten: de verschillen horen dan rond 0 ms te
       liggen. "Kalibratie stoppen" zet alle spelers weer aan en stopt de kalibratietrack.</p>
   </section>
+  </details>
 </main>
 <div id="toast"></div>
-<script src="/static/calibrate.js?v=6"></script>
+<script src="/static/calibrate.js?v=7"></script>
 </body>
 </html>

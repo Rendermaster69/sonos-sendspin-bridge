@@ -13,7 +13,7 @@ header h1 { font-size: 20px; margin: 0; }
 header .meta { color: var(--muted); font-size: 13px; }
 header a { color: var(--accent); }
 main { max-width: 1100px; margin: 0 auto; padding: 20px 16px 60px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
-section.card, .zone { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; }
+section.card, details.card, .zone { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; }
 h2 { font-size: 16px; margin: 0 0 12px; }
 h3 { font-size: 15px; margin: 0; }
 .zones { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
@@ -49,3 +49,7 @@ code { background: var(--bg); padding: 1px 5px; border-radius: 4px; font-size: 1
 table.plan { border-collapse: collapse; width: 100%; font-size: 14px; font-variant-numeric: tabular-nums; }
 table.plan th, table.plan td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
 meter { width: 160px; }
+
+details.card { margin-top: 0; }
+details.card > section { margin-top: 22px; }
+.big { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; margin: 6px 0; }

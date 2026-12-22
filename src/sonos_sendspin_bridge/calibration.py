@@ -21,7 +21,7 @@ from functools import lru_cache
 
 import numpy as np
 
-from .audio import calibration_onsets_s, chirp_a
+from .audio import bench_onsets_s, calibration_onsets_s, chirp_a, chirp_b
 
 MATCH_TOLERANCE_S = 0.004
 
@@ -92,19 +92,20 @@ def first_arrival(env: np.ndarray, peak: int, sample_rate: int, lookback_s: floa
 
 
 @lru_cache(maxsize=8)
-def _template(sample_rate: int) -> np.ndarray:
-    return chirp_a(sample_rate).astype(np.float64)
+def _template(sample_rate: int, down: bool = False) -> np.ndarray:
+    return (chirp_b if down else chirp_a)(sample_rate).astype(np.float64)
 
 
-def detect_chirps(samples: np.ndarray, sample_rate: int) -> tuple[np.ndarray, np.ndarray, float]:
+def detect_chirps(samples: np.ndarray, sample_rate: int, *, down: bool = False,
+                  min_distance_s: float = 0.35, relative: float = 0.12) -> tuple[np.ndarray, np.ndarray, float]:
     """Chirp onsets (seconds from the first sample), their heights and the noise level."""
-    env = matched_envelope(np.asarray(samples, dtype=np.float64), _template(sample_rate))
+    env = matched_envelope(np.asarray(samples, dtype=np.float64), _template(sample_rate, down))
     if len(env) == 0:
         return np.zeros(0), np.zeros(0), 1e-12
     noise = float(np.median(env)) + 1e-12
     top = float(np.percentile(env, 99.9))
-    threshold = max(noise * 8.0, 0.12 * top)
-    peaks = find_peaks(env, sample_rate, min_distance_s=0.35, threshold=threshold)
+    threshold = max(noise * 8.0, relative * top)
+    peaks = find_peaks(env, sample_rate, min_distance_s=min_distance_s, threshold=threshold)
     onsets = np.array([first_arrival(env, p, sample_rate) for p in peaks], dtype=np.float64) / sample_rate
     heights = np.array([env[p] for p in peaks], dtype=np.float64)
     return onsets, heights, noise
@@ -126,6 +127,30 @@ class SegmentResult:
     spread_ms: float | None = None
     misfit_ms: list[float] = field(default_factory=list)
     """Every detection's distance to the nearest chirp of the track, for the log."""
+    lost_ms: float = 0.0
+    """How much audio the phone lost during this measurement, seen as jumps in the chirps."""
+    unnoticed_ms: float = 0.0
+    """The part of that which the page did not notice, so probably more between measurements."""
+    times: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    """Recording time (s) of every detection."""
+
+    def apply_noticed_losses(self, spec: str, start_s: float) -> float:
+        """``spec``: the losses the page noticed, as "second:ms,second:ms" counted from the
+        start of this measurement. Returns their total (ms)."""
+        losses = []
+        for part in spec.split(",")[:50]:
+            at, _, ms = part.partition(":")
+            try:
+                losses.append((float(at), float(ms)))
+            except ValueError:
+                continue
+        total = sum(ms for _, ms in losses)
+        if len(self.arrivals):
+            # Lost before the first chirp: that does not show in the chirps themselves.
+            first = float(self.arrivals[0]) - start_s
+            self.arrivals = self.arrivals + sum(ms for at, ms in losses if at < first) / 1000
+        self.unnoticed_ms = self.lost_ms - total if self.lost_ms - total > 8.0 else 0.0
+        return total
 
     def as_dict(self) -> dict:
         return {
@@ -135,6 +160,7 @@ class SegmentResult:
             "found": self.found,
             "expected": self.expected,
             "level_db": round(self.level_db, 1),
+            "lost_ms": round(self.lost_ms, 1),
             "spread_ms": None if self.spread_ms is None else round(self.spread_ms, 2),
             "track_s": None if not len(self.onsets) else round(float(self.onsets[0]), 1),
         }
@@ -190,6 +216,7 @@ def analyze_segment(samples: np.ndarray, sample_rate: int, start_s: float,
     if len(onsets):
         j = np.abs((times - c)[:, None] - onsets[None, :]).argmin(axis=1)
         res.misfit_ms = [round(float(v) * 1000, 1) for v in times - c - onsets[j]]
+        res.times = start_s + times
     if len(hit) >= 2:
         resid = (times[hit] - matched_onsets) - c
         res.spread_ms = float(np.std(resid) * 1000)
@@ -206,6 +233,65 @@ def analyze_segment(samples: np.ndarray, sample_rate: int, start_s: float,
     return res
 
 
+LOSS_MIN_S = 0.015  # smaller jumps are echo
+LOSS_MAX_S = 0.3
+LOSS_UNIT_S = 0.01  # audio is lost in whole buffers; a player that corrects itself moves by any amount
+LOSS_UNIT_TOLERANCE_S = 0.0015
+
+
+def _follow(times: np.ndarray, onsets: np.ndarray, c: float) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """With track second 0 at about ``c``: (time, onset, time - onset) of the chirps that
+    agree with a neighbour, when the only jumps between them are lost audio."""
+    j = np.abs((times - c)[:, None] - onsets[None, :]).argmin(axis=1)
+    r = times - onsets[j]
+    near = np.flatnonzero(np.abs(r - c) < LOSS_MAX_S)
+    if len(near) < 2:
+        return None
+    t, o, r = times[near], onsets[j][near], r[near]
+    same = np.abs(np.diff(r)) < MATCH_TOLERANCE_S
+    keep = np.r_[False, same] | np.r_[same, False]
+    t, o, r = t[keep], o[keep], r[keep]
+    jumps = np.diff(r)
+    jumps = jumps[np.abs(jumps) >= LOSS_MIN_S]
+    whole = np.abs(jumps - np.round(jumps / LOSS_UNIT_S) * LOSS_UNIT_S) < LOSS_UNIT_TOLERANCE_S
+    if len(r) < 2 or (jumps > 0).any() or not whole.all() or len(np.unique(o)) != len(o):
+        return None
+    return t, o, r
+
+
+def repair_losses(res: SegmentResult, times: np.ndarray, onsets: np.ndarray) -> None:
+    """Undo the jumps of a phone that dropped pieces of the recording (often 40 ms each).
+
+    Every chirp after a lost piece arrives that much too early. The jumps show in the
+    chirps themselves, so all are moved back to the timeline at the start of the
+    measurement.
+    """
+    if len(times) < 4:
+        return
+    if res.ok:
+        starts = np.array([np.median(res.arrivals - res.onsets)])
+    else:
+        # Two chirps with nothing lost in between are exactly as far apart as in the track.
+        i, j = np.nonzero(np.abs(np.diff(times)[:, None] - np.diff(onsets)[None, :]) < MATCH_TOLERANCE_S)
+        starts = times[i] - onsets[j]
+    found = [(len(f[0]), float(c), f) for c in starts if (f := _follow(times, onsets, float(c))) is not None]
+    if not found:
+        return
+    count, start, (t, o, r) = max(found, key=lambda x: x[0])
+    runner = max((n for n, c, _ in found if abs(c - start) > LOSS_MAX_S), default=0)
+    jumps = np.diff(r)
+    jumps[np.abs(jumps) < LOSS_MIN_S] = 0.0
+    if not jumps.any() or count < max(4, 0.6 * res.expected) or runner >= 0.7 * count:
+        return
+    shift = np.r_[0.0, np.cumsum(jumps)]
+    res.arrivals, res.onsets = t - shift, o
+    res.spread_ms = float(np.std(res.arrivals - o) * 1000)
+    res.lost_ms = float(-shift[-1] * 1000)
+    res.ok = res.spread_ms <= 3.0
+    if res.ok:
+        res.message = f"{len(o)} piepjes herkend, {res.level_db:.0f} dB boven de ruis."
+
+
 def analyze_recording(samples: np.ndarray, sample_rate: int, start_s: float,
                       onsets: np.ndarray | None = None, window_s: float = 7.0) -> SegmentResult:
     """Like :func:`analyze_segment`, but a longer recording may contain a bad part.
@@ -214,6 +300,7 @@ def analyze_recording(samples: np.ndarray, sample_rate: int, start_s: float,
     the best stretch of ``window_s`` seconds counts, the latest one if several are equal.
     """
     whole = analyze_segment(samples, sample_rate, start_s, onsets)
+    repair_losses(whole, whole.times, calibration_onsets_s() if onsets is None else onsets)
     size = round(window_s * sample_rate)
     if whole.ok or len(samples) < size + sample_rate:
         return whole
@@ -223,3 +310,104 @@ def analyze_recording(samples: np.ndarray, sample_rate: int, start_s: float,
         if res.ok and (not best.ok or len(res.arrivals) >= len(best.arrivals)):
             best = res
     return best
+
+
+@dataclass
+class PairResult:
+    """Two players heard at once: how much later the Sonos is than the reference."""
+
+    ok: bool
+    message: str
+    offset_ms: float | None = None
+    heard_ref: int = 0
+    heard_sonos: int = 0
+    expected: int = 0
+    pairs: int = 0
+    spread_ms: float | None = None
+
+    def as_dict(self) -> dict:
+        return {k: round(v, 2) if isinstance(v, float) else v for k, v in self.__dict__.items()}
+
+
+def _anchors(times: np.ndarray, onsets: np.ndarray) -> list[float]:
+    """Candidates for when track second 0 is heard: where most beeps of a stretch agree."""
+    out: list[tuple[int, float]] = []
+    end = float(times[-1]) if len(times) else 0.0
+    for lo in np.arange(0.0, max(end - 7.0, 0.0) + 0.1, 3.0):
+        part = times[(times >= lo) & (times < lo + 8.0)]
+        cands = np.sort((part[:, None] - onsets[None, :]).ravel())
+        count = np.searchsorted(cands, cands + PAIR_TOLERANCE_S, side="right") - np.arange(len(cands))
+        for k in np.argsort(count)[::-1][:12]:
+            if count[k] >= 3 and all(abs(cands[k] - c) > 0.2 for _, c in out):
+                out.append((int(count[k]), float(cands[k])))
+    return [c for _, c in sorted(out, reverse=True)[:16]]
+
+
+PAIR_WINDOW_S = 1.5
+PAIR_TOLERANCE_S = 0.003
+MAX_OFFSET_S = 1.5
+
+
+def compare_players(samples: np.ndarray, sample_rate: int) -> PairResult:
+    """Compare the track's beeps (reference) with the Sonos beeps in one recording.
+
+    Only beeps that sound shortly after one another are compared. A phone that loses
+    bits of the recording shifts both players alike, so that hardly matters: just the
+    few pairs with such a gap in between disagree, and the majority wins.
+    """
+    ref_onsets, sonos_onsets = calibration_onsets_s(), bench_onsets_s()
+    ref, _, _ = detect_chirps(samples, sample_rate, min_distance_s=0.1, relative=0.04)
+    son, _, _ = detect_chirps(samples, sample_rate, down=True, min_distance_s=0.1, relative=0.04)
+    res = PairResult(False, "", expected=max(0, int(len(samples) / sample_rate) - 1))
+
+    def own_beeps(times: np.ndarray, onsets: np.ndarray, start: float) -> tuple[np.ndarray, np.ndarray]:
+        """(time, arrival - onset) of the beeps that agree with their neighbours; the rest
+        is echo, noise or the other player."""
+        i, j = np.nonzero(np.abs((times - start)[:, None] - onsets[None, :]) < MAX_OFFSET_S)
+        t, r = times[i], times[i] - onsets[j]
+        near = np.abs(t[:, None] - t[None, :]) < 5.0
+        keep = (near & (np.abs(r[:, None] - r[None, :]) < PAIR_TOLERANCE_S)).sum(axis=1) >= 3
+        return t[keep], r[keep]
+
+    # Both play the same track at nearly the same moment, so either one can tell where in
+    # the track we are. Only the right place gives many pairs that agree.
+    best = np.zeros(0)
+    others = 0
+    alone = (0, 0)
+    for start in dict.fromkeys([*_anchors(ref, ref_onsets), *_anchors(son, sonos_onsets)]):
+        ref_t, ref_r = own_beeps(ref, ref_onsets, start)
+        son_t, son_r = own_beeps(son, sonos_onsets, start)
+        heard = len(np.unique(ref_t)), len(np.unique(son_t))
+        if sum(heard) > sum(alone):
+            alone = heard
+        i, j = np.nonzero(np.abs(ref_t[:, None] - son_t[None, :]) < PAIR_WINDOW_S)
+        diff = np.sort(son_r[j] - ref_r[i])
+        if not len(diff):
+            continue
+        count = np.searchsorted(diff, diff + PAIR_TOLERANCE_S, side="right") - np.arange(len(diff))
+        lo = int(np.argmax(count))
+        group = diff[lo : lo + int(count[lo])]
+        if len(group) > len(best):
+            best = group
+            rest = count[np.abs(diff - np.median(group)) > 0.01]
+            others = int(rest.max()) if len(rest) else 0
+            res.heard_ref, res.heard_sonos = heard
+    if len(best) < 5:
+        res.heard_ref, res.heard_sonos = alone
+    if max(res.heard_ref, res.heard_sonos) < 5:
+        res.message = "Geen piepjes herkend. Speelt de kalibratie, en staan beide spelers hard genoeg?"
+        return res
+    if min(res.heard_ref, res.heard_sonos) < 4 or len(best) < 5:
+        who = "de referentie" if res.heard_ref < res.heard_sonos else "de Sonos"
+        res.message = f"Ik hoor {who} te zacht. Zet die harder, of de andere zachter."
+        return res
+    offset = float(np.median(best))
+    res.pairs, res.offset_ms = len(best), offset * 1000
+    res.spread_ms = float(np.std(best) * 1000)
+    if len(best) < 8 or others > 0.6 * len(best):
+        res.message = "De meting was niet eenduidig. Blijf stil staan en meet nog een keer."
+        return res
+    res.ok = True
+    late = "later" if offset > 0 else "eerder"
+    res.message = f"De Sonos klinkt {abs(offset) * 1000:.1f} ms {late} dan de referentie."
+    return res

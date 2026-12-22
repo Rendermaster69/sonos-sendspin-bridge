@@ -21,8 +21,8 @@ from aiosendspin.noise import Identity  # noqa: E402
 from aiosendspin.server import AudioFormat, ClientAddedEvent  # noqa: E402
 from sendspin.serve.server import SendspinPlayerServer  # noqa: E402
 
-from sonos_sendspin_bridge.audio import calibration_track, chirp_a  # noqa: E402
-from sonos_sendspin_bridge.calibration import matched_envelope  # noqa: E402
+from sonos_sendspin_bridge.audio import bench_onsets_s, calibration_track, chirp_a  # noqa: E402
+from sonos_sendspin_bridge.calibration import detect_chirps, match_track, matched_envelope  # noqa: E402
 from sonos_sendspin_bridge.config import ZoneConfig  # noqa: E402
 from sonos_sendspin_bridge.sonos import SonosDirectory  # noqa: E402
 from sonos_sendspin_bridge.zone import Zone  # noqa: E402
@@ -157,7 +157,8 @@ def track_chunk(start: int, n: int) -> bytes:
     return np.stack([v, v], axis=1).tobytes()
 
 
-async def test_calibration_track_plays_and_mute_silences(tmp_path: Path) -> None:
+@pytest.mark.parametrize("bench", [False, True])
+async def test_calibration_track_plays_and_mute_silences(tmp_path: Path, bench: bool) -> None:
     """The calibration chirps reach the Sonos stream; muting for calibration silences it
     while the timing keeps running."""
     loop = asyncio.get_running_loop()
@@ -199,6 +200,8 @@ async def test_calibration_track_plays_and_mute_silences(tmp_path: Path) -> None
     )
     content: dict[int, np.ndarray] = {}
     original_add = zone.buffer.add
+    zone.set_pattern(bench)
+    listen_s = 15.0 if bench else 4.0
 
     def spy_add(ts: int, frames: np.ndarray) -> None:
         content[round(zone.buffer.ts_to_index(ts))] = frames[:, 0].copy()
@@ -224,16 +227,21 @@ async def test_calibration_track_plays_and_mute_silences(tmp_path: Path) -> None
             start = loop.time()
             async for chunk in resp.content.iter_chunked(8192):
                 data.extend(chunk)
-                if muted_at is None and loop.time() > start + 4.0:
+                if muted_at is None and loop.time() > start + listen_s:
                     zone.set_calibration_mute(True)
                     muted_at = len(data)
-                if loop.time() > start + 8.0:
+                if loop.time() > start + listen_s + 4.0:
                     break
         assert zone.model is not None
         pcm = np.frombuffer(bytes(data[44 : 44 + (len(data) - 44) // 4 * 4]), dtype="<i2").reshape(-1, 2)[:, 0]
         before = pcm[: (muted_at - 44) // 4].astype(np.float64)
-        env = matched_envelope(before, chirp_a(RATE).astype(np.float64))
-        assert env.max() > 1000, "no chirps in the stream before muting"
+        if bench:  # its own beeps, on its own schedule
+            times, _, _ = detect_chirps(before, RATE, down=True)
+            _, hit, _, _ = match_track(times, bench_onsets_s(), tol=0.001)
+            assert len(hit) >= 4 and len(hit) == len(times)
+        else:
+            env = matched_envelope(before, chirp_a(RATE).astype(np.float64))
+            assert env.max() > 1000, "no chirps in the stream before muting"
         tail = pcm[-RATE:]
         assert not tail.any(), "zone still audible after calibration mute"
         assert zone.status()["calibration_muted"] is True

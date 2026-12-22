@@ -10,7 +10,7 @@ import secrets
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from aiohttp import web
@@ -24,12 +24,16 @@ from .audio import (
     volume_to_gain,
     wav_stream_header,
 )
+from .bench import PatternSource
 from .buffer import ContentBuffer
 from .config import ZoneConfig
 from .measure import PositionLock
 from .sendspin_link import LinkHandlers, SendspinLink
 from .sonos import SonosDirectory, SonosSpeaker
 from .timing import ContentCursor, PlaybackModel
+
+if TYPE_CHECKING:
+    from .native import NativeGroups
 
 logger = logging.getLogger(__name__)
 
@@ -53,9 +57,21 @@ class Zone:
         listen_port: int,
         unpaired_access: bool,
         sonos_offset_ms: Callable[[], float] | None = None,
+        native: NativeGroups | None = None,
     ) -> None:
         self.cfg = cfg
         self._sonos_offset_ms = sonos_offset_ms or (lambda: 0.0)
+        self.native = native
+        self.leader: Zone | None = None
+        """The zone whose Sonos feeds ours, as one Sonos group. None = we fetch our own stream."""
+        self.group_id: str | None = None
+        """Our group in Music Assistant."""
+        self.join_blocked_until = 0.0
+        self.wants_start = False
+        """Music started and our Sonos still has to be told to play."""
+        self._rejoins = 0
+        self.detached = False
+        """Someone picked another source on this Sonos: leave it alone until the next start."""
         self.id = cfg.zone_id
         self.rate = cfg.sample_rate
         self.directory = directory
@@ -74,6 +90,9 @@ class Zone:
         self.last_error: str | None = None
         self.cal_muted = False
         """Silenced by the calibration while another player is measured."""
+        self.pattern: PatternSource | None = None
+        """Bench measurement: play our own beeps instead of those in the track."""
+        self.room_muted = False
         self._timing_changed = time.monotonic()
         self._startup_ms: float | None = None
         """Start latency measured on an earlier connection: a better guess than the default."""
@@ -109,6 +128,7 @@ class Zone:
                 on_stream_clear=self._on_stream_clear,
                 on_command=self._on_command,
                 on_disconnect=self._on_disconnect,
+                on_group=self._on_group,
             ),
         )
 
@@ -116,7 +136,11 @@ class Zone:
 
     @property
     def total_delay_ms(self) -> float:
-        """Shared Sonos offset plus this zone's own fine-tuning."""
+        """One delay for all Sonos when they sync themselves, otherwise the shared Sonos
+        offset plus this zone's own fine-tuning."""
+        together = self.native.delay_ms() if self.native is not None else None
+        if together is not None:
+            return together
         return float(self._sonos_offset_ms()) + self.cfg.extra_delay_ms
 
     @property
@@ -128,6 +152,8 @@ class Zone:
     @property
     def timing_ready(self) -> bool:
         """The timing is measured and has been steady long enough to be heard."""
+        if self.leader is not None:
+            return self.leader.timing_ready
         model = self.model
         if model is None or not self.stream_active:
             return False
@@ -175,6 +201,8 @@ class Zone:
             logger.warning("[%s] server sent %d Hz, expected %d Hz", self.id, pcm.sample_rate, self.rate)
         frames = pcm_to_int16(data, pcm.bit_depth, pcm.channels)
         self.buffer.add(server_ts_us, frames)
+        if self.pattern is not None:
+            self.pattern.feed(round(self.buffer.ts_to_index(server_ts_us)), frames)
         self._data_event.set()
 
     def _on_stream_start(self, message: StreamStartMessage) -> None:
@@ -183,10 +211,17 @@ class Zone:
         self.buffer.clear()
         self.cursor.reset()
         self._gap_open = False
+        if self.pattern is not None:
+            self.pattern.reset()
         self.stream_active = True
         self.last_activity = time.monotonic()
         logger.info("[%s] stream start", self.id)
-        if self.cfg.takeover:
+        self.detached = False
+        self.wants_start = True
+        self._rejoins = 0
+        if self.native is not None:
+            self.native.request()  # decides who fetches the stream, and starts it
+        elif self.cfg.takeover:
             asyncio.get_running_loop().create_task(self.ensure_sonos_playing())
 
     def _on_stream_end(self, roles: list[str] | None) -> None:
@@ -198,16 +233,30 @@ class Zone:
         self._gap_open = False
         self.last_activity = time.monotonic()
         logger.info("[%s] stream end", self.id)
+        self._topology_changed()
 
     def _on_stream_clear(self, roles: list[str] | None) -> None:
         if roles is None or "player" in roles:
+            if self.pattern is not None:
+                self.pattern.reset()
             self.buffer.clear()
             self.cursor.reset()
 
     def _on_disconnect(self) -> None:
         self.stream_active = False
+        self.last_activity = time.monotonic()
         self.buffer.clear()
         self.cursor.reset()
+        self._topology_changed()
+
+    def _on_group(self, group_id: str) -> None:
+        if group_id != self.group_id:
+            self.group_id = group_id
+            self._topology_changed()
+
+    def _topology_changed(self) -> None:
+        if self.native is not None:
+            self.native.request()
 
     def _on_command(self, payload: ServerCommandPayload) -> None:
         cmd = payload.player
@@ -231,7 +280,7 @@ class Zone:
             if self.cfg.volume_mode == "sonos" and self.speaker is not None:
                 target = round(volume * self.cfg.max_volume / 100)
                 await self.speaker.set_volume(target)
-                await self.speaker.set_mute(muted)
+                await self.speaker.set_mute(muted or self.room_muted)
                 self._last_sonos_volume = target
             await self.link.report_volume(volume, muted)
         except Exception as err:  # noqa: BLE001
@@ -250,7 +299,54 @@ class Zone:
             self.speaker = SonosSpeaker(device)
         return self.speaker
 
+    @property
+    def connecting(self) -> bool:
+        """Just told to play: the Sonos needs a moment to fetch the stream."""
+        return time.monotonic() - self._last_start < CONNECT_GRACE_S
+
+    async def follow(self, leader: Zone) -> bool:
+        """Play along with ``leader`` as one Sonos group. True when something changed."""
+        async with self._sonos_lock:
+            mine, lead = await self.resolve_speaker(), await leader.resolve_speaker()
+            if mine is None or lead is None:
+                raise RuntimeError(self.last_error or leader.last_error or "Sonos niet gevonden")
+            if self.leader is leader:
+                if mine.uid in await lead.group_uids():
+                    return False
+                uri = await mine.current_uri()
+                if uri and not uri.startswith("x-rincon:") and not self._is_our_uri(uri) \
+                        and await mine.transport_state() == "PLAYING":
+                    logger.info("[%s] another source was picked on the Sonos: leaving it alone", self.id)
+                    self.leader, self.detached = None, True
+                    return True
+                self._rejoins += 1
+                if self._rejoins > 3:
+                    raise RuntimeError("de Sonos blijft niet in de groep")
+            # Our own stream ends here; its writer leaves the clean-up to us.
+            self.session_id += 1
+            self.model = None
+            self._last_start = -1000.0
+            await mine.join(lead)
+            self.leader = leader
+            self.wants_start = False
+            self.last_error = None
+        if self.cfg.volume_mode == "sonos":
+            await self._apply_volume(self.link.volume, self.link.muted)
+        return True
+
+    async def unfollow(self) -> None:
+        async with self._sonos_lock:
+            if self.leader is None:
+                return
+            logger.info("[%s] leaves the Sonos group of %s", self.id, self.leader.id)
+            self.leader = None
+            self.wants_start = self.stream_active
+            if self.speaker is not None:
+                await self.speaker.unjoin()
+
     async def ensure_sonos_playing(self, force: bool = False) -> bool:
+        if self.leader is not None:
+            return await self.leader.ensure_sonos_playing(force)
         async with self._sonos_lock:
             speaker = await self.resolve_speaker()
             if speaker is None:
@@ -258,8 +354,7 @@ class Zone:
             try:
                 # Just told to play and still connecting counts too: a second play command
                 # would only cut off the first.
-                connecting = time.monotonic() - self._last_start < CONNECT_GRACE_S
-                if (not force and (self.session_writer_running or connecting)
+                if (not force and (self.session_writer_running or self.connecting)
                         and self._is_our_uri(await speaker.current_uri())):
                     return True
                 if self.cfg.members:
@@ -286,6 +381,9 @@ class Zone:
 
     async def stop_sonos(self, only_idle: bool = False) -> bool:
         """Let go of the Sonos. With ``only_idle`` not when music started in the meantime."""
+        if self.leader is not None:
+            await self.unfollow()
+            return True
         async with self._sonos_lock:
             if only_idle and self.stream_active:
                 return False
@@ -298,6 +396,7 @@ class Zone:
                     if not only_idle or self._is_our_uri(await self.speaker.current_uri()):
                         await self.speaker.stop()
             self.owned = False
+            self._topology_changed()
             return True
 
     @property
@@ -307,6 +406,34 @@ class Zone:
     def set_calibration_mute(self, muted: bool) -> None:
         """Silence this zone (timing keeps running) while another player is measured."""
         self.cal_muted = muted
+
+    def set_pattern(self, on: bool) -> None:
+        self.pattern = PatternSource(self.rate) if on else None
+
+    @property
+    def beeping(self) -> bool:
+        """Bench measurement: our Sonos knows where in the track it is, so it beeps."""
+        source = self.leader or self
+        return source.pattern is not None and source.pattern.track_start is not None
+
+    async def set_room_mute(self, muted: bool) -> None:
+        """Mute the Sonos itself: rooms in one Sonos group all play the same stream."""
+        if self.room_muted == muted or self.speaker is None:
+            return
+        await self.speaker.set_mute(muted or (self.link.muted and self.cfg.volume_mode == "sonos"))
+        self.room_muted = muted
+
+    @property
+    def timing_locked(self) -> bool:
+        """The start of the stream is known as precisely as it gets."""
+        source = self.leader or self
+        return source.lock.unavailable or not source.cfg.auto_measure or source.lock.locked
+
+    def snap(self) -> None:
+        """Go to a changed delay at once instead of sliding there sample by sample."""
+        source = self.leader or self
+        source.cursor.reset()
+        source._timing_changed = time.monotonic()
 
     def play_test_tone(self, seconds: float = 3.0, freq: float = 440.0) -> None:
         self._tone = test_tone(self.rate, seconds, freq)
@@ -368,7 +495,7 @@ class Zone:
     async def _after_sonos_disconnect(self) -> None:
         """The Sonos dropped our stream by itself: reconnect, unless someone picked another source."""
         await asyncio.sleep(1.0)
-        if self.session_writer_running or self.speaker is None:
+        if self.session_writer_running or self.speaker is None or self.leader is not None:
             return
         if not (self.stream_active or self.cfg.keep_alive) or time.monotonic() - self._last_restart < 10:
             return
@@ -459,6 +586,8 @@ class Zone:
         self.buffer.discard_before(start - self.rate)
         if self.cal_muted:
             return np.zeros_like(frames)
+        if self.pattern is not None:
+            frames = self.pattern.render(start, count)
         if self.cfg.volume_mode == "software":
             frames = apply_gain(frames, volume_to_gain(self.link.volume, self.link.muted))
         return frames
@@ -541,7 +670,8 @@ class Zone:
     async def _check_lost_stream(self) -> None:
         """Music is playing but the Sonos has no connection to us: keep trying, unless
         someone picked another source on the Sonos."""
-        if (self.model is not None or not self.stream_active or not self.cfg.takeover or self.speaker is None
+        if (self.model is not None or self.leader is not None or self.speaker is None
+                or not self.stream_active or not self.cfg.takeover
                 or self._sonos_lock.locked()  # being started right now
                 or time.monotonic() - max(self._last_restart, self._last_start) < RESTART_BACKOFF_S
                 or time.monotonic() - self.last_activity < CONNECT_GRACE_S):
@@ -549,6 +679,10 @@ class Zone:
         if self._is_our_uri(await self.speaker.current_uri()):
             logger.warning("[%s] Sonos lost the stream while music is playing, reconnecting", self.id)
             await self._recover()
+        elif self.native is not None and not self.wants_start and not self.detached:
+            logger.info("[%s] another source was picked on the Sonos: leaving it alone", self.id)
+            self.detached = True
+            self._topology_changed()
 
     async def _monitor_loop(self) -> None:
         """Idle handling, Sonos ownership and volume changes made on the Sonos itself."""
@@ -579,7 +713,7 @@ class Zone:
                         logger.info("[%s] idle for %.0fs, stopping Sonos stream", self.id, idle_for)
                         await self.stop_sonos(only_idle=True)
                         continue
-                if self.cfg.volume_mode == "sonos" and self.session_writer_running:
+                if self.cfg.volume_mode == "sonos" and (self.session_writer_running or self.leader is not None):
                     vol, muted = await self.speaker.get_volume()
                     if self._last_sonos_volume is not None and vol != self._last_sonos_volume and self.cfg.max_volume:
                         mapped = min(100, round(vol * 100 / self.cfg.max_volume))
@@ -593,11 +727,12 @@ class Zone:
     # -- status -----------------------------------------------------------------------
 
     def status(self) -> dict[str, Any]:
-        model = self.model
+        source = self.leader or self  # the Sonos that fetches the stream has the timing
+        model = source.model
         latency_ms = None
-        if model is not None and self._t_conn_us is not None:
-            latency_ms = round((model.p0_us - self._t_conn_us) / 1000.0)
-        lock = self.lock.status()
+        if model is not None and source._t_conn_us is not None:
+            latency_ms = round((model.p0_us - source._t_conn_us) / 1000.0)
+        lock = source.lock.status()
         return {
             "id": self.id,
             "name": self.cfg.name,
@@ -614,7 +749,8 @@ class Zone:
                 "error": self.link.last_error,
             },
             "stream_active": self.stream_active,
-            "sonos_streaming": self.session_writer_running,
+            "sonos_streaming": source.session_writer_running,
+            "follows": self.leader.cfg.name if self.leader is not None else None,
             "measured": bool(model and model.measured),
             "drift_ppm": round(model.drift_ppm, 1) if model else None,
             "sonos_latency_ms": latency_ms,

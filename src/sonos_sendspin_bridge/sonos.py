@@ -152,6 +152,8 @@ class SonosSpeaker:
         meta = stream_metadata(uri, title, mime=mime)
 
         def _play() -> None:
+            if not self.device.is_coordinator:
+                self.device.unjoin()  # a room in someone else's group does not take a stream
             self.device.avTransport.SetAVTransportURI(
                 [("InstanceID", 0), ("CurrentURI", uri), ("CurrentURIMetaData", meta)]
             )
@@ -190,6 +192,25 @@ class SonosSpeaker:
 
     async def set_mute(self, muted: bool) -> None:
         await self._run(lambda: setattr(self.device, "mute", bool(muted)))
+
+    @property
+    def uid(self) -> str:
+        return self.device.uid
+
+    async def join(self, leader: SonosSpeaker) -> None:
+        await self._run(lambda: self.device.join(leader.device))
+
+    async def unjoin(self) -> None:
+        await self._run(self.device.unjoin)
+
+    async def group_uids(self) -> set[str]:
+        """Every room in this room's Sonos group, itself included."""
+
+        def _read() -> set[str]:
+            group = self.device.group
+            return {m.uid for m in group.members} if group else {self.device.uid}
+
+        return await self._run(_read)
 
     async def group_with(self, members: list[SoCo]) -> None:
         def _join() -> None:

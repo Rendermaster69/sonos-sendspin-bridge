@@ -12,6 +12,7 @@ import pytest
 from sonos_sendspin_bridge.calibration import SegmentResult
 from sonos_sendspin_bridge.calibrator import Calibrator
 from sonos_sendspin_bridge.config import BridgeConfig, ZoneConfig
+from sonos_sendspin_bridge.native import NativeGroups
 from sonos_sendspin_bridge.session import CalibrationRun, PlayerInfo
 from sonos_sendspin_bridge.sonos import SonosDirectory
 from sonos_sendspin_bridge.timing import PlaybackModel
@@ -116,6 +117,7 @@ async def test_apply_shares_the_sonos_offset(tmp_path: Path, old: float) -> None
     zones = {n: make_zone(tmp_path, n, lambda: cfg.sonos_offset_ms) for n in ("a", "b", "c")}
     zones["b"].cfg.extra_delay_ms = old
     bridge = SimpleNamespace(cfg=cfg, zones=zones, save=lambda: None, ip="x")
+    bridge.native = NativeGroups(bridge)  # type: ignore[arg-type]
     cal = Calibrator(bridge)  # type: ignore[arg-type]
     cal.run = CalibrationRun({"ref": PlayerInfo("ref", "Ref"), "a": PlayerInfo("a", "A", "a", 0.0)}, "ref")
     cal.run.add("ref", "r", 0.0, result(0.0))

@@ -13,6 +13,7 @@ from sonos_sendspin_bridge import calibrator as cal_mod
 from sonos_sendspin_bridge import groups as groups_mod
 from sonos_sendspin_bridge.calibrator import Calibrator
 from sonos_sendspin_bridge.config import BridgeConfig, load_config, save_config
+from sonos_sendspin_bridge.native import NativeGroups
 from sonos_sendspin_bridge.groups import GroupGuard, group_snapshot
 
 SHIELD, A, B, G = (f"media_player.{n}" for n in ("shield", "a", "b", "group"))
@@ -71,6 +72,7 @@ def ha(monkeypatch: pytest.MonkeyPatch) -> FakeHA:
 
 def make_bridge(cfg: BridgeConfig | None = None) -> Any:
     bridge = SimpleNamespace(cfg=cfg or BridgeConfig(), zones={}, save=lambda: None, ip="x")
+    bridge.native = NativeGroups(bridge)  # type: ignore[arg-type]
     bridge.calibrator = Calibrator(bridge)
     bridge.groups = GroupGuard(bridge)
     return bridge

@@ -1,5 +1,11 @@
 "use strict";
-// Walk-around calibration on a phone.
+// Calibration on a phone, in two ways.
+//
+// From the couch ("bench"): the reference and one Sonos beep at the same time, each with
+// its own tone, and the bridge compares them within one recording. Whatever the phone
+// does wrong (latency, clock, lost audio) hits both alike.
+//
+// Walking around:
 //
 // The phone records one continuous recording. Every measurement uploads a piece of it
 // plus where that piece starts (in recording seconds, from the audio sample counter).
@@ -11,8 +17,8 @@ const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const st = {
   ctx: null, stream: null, fs: 48000, mode: null,
-  chunks: [], lastFrame: 0,
-  recording: null, base: null, marks: [], suspect: 0, clockGap: null, interruptions: 0, lastGapMs: 0, micProblem: "",
+  chunks: [], lastFrame: 0, history: [],
+  recording: null, base: null, marks: [], suspect: 0, jumps: [], bench: null, clockGap: null, interruptions: 0, lastGapMs: 0, micProblem: "",
   node: null, src: null,
   players: [], status: null, busy: false, wake: null, started: false, results: {},
 };
@@ -52,7 +58,10 @@ function addChunk(frame, data) {
   st.chunks.push({ frame, data });
   st.lastFrame = Math.max(st.lastFrame, frame + data.length);
   const now = performance.now() / 1000;
-  st.marks.push({ now, d: (frame + data.length) / st.fs - now });
+  const d = (frame + data.length) / st.fs - now;
+  st.marks.push({ now, d });
+  st.history.push({ frame: frame + data.length, d });
+  if (st.history.length > 200) st.history.shift();
   const keepFrom = st.lastFrame - st.fs * 40;
   while (st.chunks.length && st.chunks[0].frame + st.chunks[0].data.length < keepFrom) st.chunks.shift();
 }
@@ -77,7 +86,11 @@ function extract(startFrame, count) {
 // Blocks of audio may arrive late because the page is busy; that says nothing about the
 // recording. So look at the least delayed block of the last second, and only believe a
 // shift that is still there a moment later.
-const GAP_S = 0.06;
+//
+// Phones also lose small pieces now and then (40 ms is common). Those are remembered in
+// st.jumps and added to the time of everything recorded after them.
+const GAP_S = 0.015;
+const MAX_LOSS_S = 1.0;
 const GAP_WINDOW_S = 1.2;
 
 function checkContinuity() {
@@ -95,22 +108,46 @@ function checkContinuity() {
   st.marks = st.marks.filter((m) => m.now > now - GAP_WINDOW_S);
   if (st.marks.length < 8 || st.marks[st.marks.length - 1].now - st.marks[0].now < 0.7 * GAP_WINDOW_S) return;
   const d = Math.max(...st.marks.map((m) => m.d));
-  if (st.base === null || d > st.base) {
+  if (st.base === null) {
+    st.base = d;
+  } else if (Math.abs(st.base - d) > GAP_S) {
+    st.suspect += 1;
+    if (st.suspect < 3) return;
+    if (Math.abs(st.base - d) > MAX_LOSS_S) {
+      interrupted(st.base - d);
+      return;
+    }
+    st.jumps.push({ frame: jumpFrame((st.base + d) / 2, d < st.base), ms: wholeBuffers((st.base - d) * 1000) });
     st.base = d;
     st.suspect = 0;
-  } else if (st.base - d > GAP_S) {
-    st.suspect += 1;
-    if (st.suspect >= 3) interrupted(st.base - d);
   } else {
     st.suspect = 0;
-    st.base += 0.05 * (d - st.base); // follows slow clock drift
+    st.base = d > st.base ? d : st.base + 0.05 * (d - st.base); // follows slow clock drift
   }
 }
+
+// Audio gets lost in whole buffers of 10 ms; our own estimate is a few ms less precise.
+function wholeBuffers(v) {
+  const tens = Math.round(v / 10) * 10;
+  return Math.abs(v - tens) <= 4 ? tens : v;
+}
+
+// Where the recording shifted: the first block after the last one on the old side.
+function jumpFrame(level, down) {
+  for (let i = st.history.length - 1; i >= 0; i -= 1) {
+    if (down ? st.history[i].d > level : st.history[i].d < level) return st.history[i].frame;
+  }
+  return st.history.length ? st.history[0].frame : st.lastFrame;
+}
+
+const lostBefore = (frame) => st.jumps.filter((j) => j.frame <= frame).reduce((sum, j) => sum + j.ms, 0);
 
 function interrupted(seconds) {
   st.recording = newId();
   st.base = null;
   st.marks = [];
+  st.history = [];
+  st.jumps = [];
   st.suspect = 0;
   st.interruptions += 1;
   st.lastGapMs = Math.round(seconds * 1000);
@@ -156,7 +193,7 @@ async function reopenMic() {
 
 async function startAudio() {
   await openMic();
-  const ctx = new AudioContext({ latencyHint: "interactive" });
+  const ctx = new AudioContext({ latencyHint: "playback" });
   st.ctx = ctx;
   st.fs = ctx.sampleRate;
   const src = (st.src = ctx.createMediaStreamSource(st.stream));
@@ -192,7 +229,7 @@ function showLevel() {
   let sum = 0;
   for (const v of samples) sum += v * v;
   const db = 10 * Math.log10(sum / n + 1e-12);
-  $("#level").value = Math.max(-80, db);
+  document.querySelectorAll(".level").forEach((m) => (m.value = Math.max(-80, db)));
   $("#level-v").textContent = `${db.toFixed(0)} dBFS`;
 }
 
@@ -233,7 +270,7 @@ async function recordUntil(frame, recording, show) {
   while (st.lastFrame < frame) {
     show(Math.max(0, Math.ceil((frame - st.lastFrame) / st.fs)));
     await sleep(250);
-    if (recording !== st.recording) throw new Interrupted("De opname werd onderbroken; meet opnieuw.");
+    if (recording && recording !== st.recording) throw new Interrupted("De opname werd onderbroken; meet opnieuw.");
     still = st.lastFrame === last ? still + 1 : 0;
     last = st.lastFrame;
     if (still > 16) throw new Error(st.micProblem || "De microfoon levert geen geluid.");
@@ -262,7 +299,10 @@ async function listen(player, btn) {
     // Nothing at all to hear: listening three times as long will not help.
     const final = seconds === LISTEN_S[LISTEN_S.length - 1] || (longer && found < 3);
     const q = new URLSearchParams({
-      player, recording, rate: st.fs, start: (startFrame / st.fs).toFixed(6), final: final ? 1 : 0,
+      player, recording, rate: st.fs, start: (startFrame / st.fs + lostBefore(startFrame) / 1000).toFixed(6),
+      lost: st.jumps.filter((j) => j.frame > startFrame && j.frame <= startFrame + count)
+        .map((j) => `${((j.frame - startFrame) / st.fs).toFixed(3)}:${j.ms.toFixed(1)}`).join(","),
+      final: final ? 1 : 0,
       interruptions: `${st.interruptions} (last ${st.lastGapMs} ms, ${st.mode})`,
     });
     const out = await api("POST", `/api/calibration/segment?${q}`, null, rec.samples.buffer);
@@ -346,14 +386,18 @@ function recordingNotice(run) {
 
 // Only the notice: a full render would replace the button that shows the progress.
 function showNotice() {
-  $("#rec-warning").textContent = recordingNotice(st.status?.run);
+  $("#rec-warning").textContent = st.status?.mode === "bench" ? "" : recordingNotice(st.status?.run);
+  $("#bench-error").textContent = st.micProblem || st.bench?.error || "";
 }
 
 function renderRun() {
   const s = st.status;
-  const run = s && s.run;
+  renderBench();
+  const run = s && s.mode !== "bench" ? s.run : null;
   $("#track").textContent = s ? s.track : "";
-  $("#state").textContent = !run ? "Geen kalibratie actief"
+  if (run && !st.walkShown) $("#walk").open = st.walkShown = true; // after a reload: "verdergaan" is in there
+  if (!run) st.walkShown = false;
+  $("#state").textContent = !run ? (s?.run ? "Meten vanaf de bank" : "Geen kalibratie actief")
     : `Kalibratie loopt${run.solo ? ` · alleen ${run.players[run.solo]?.name || ""} hoorbaar` : ""}` +
       (st.started ? ` · opname ${st.mode === "worklet" ? "nauwkeurig" : "eenvoudig"}` : " · microfoon nog uit");
   $("#resume").hidden = !run || st.started;
@@ -422,6 +466,7 @@ async function loadPlayers() {
     $("#ha-error").textContent = out.ha_error || "";
     if (out.ha_error) $("#autoplay").checked = false;
     renderPlayers();
+    renderBenchChoice();
   } catch (e) {
     $("#ha-error").textContent = "Spelers ophalen mislukt: " + e.message;
   }
@@ -449,6 +494,108 @@ async function resume() {
     $("#start-error").textContent = "Verdergaan mislukt: " + e.message;
   }
 }
+
+// ---- from the couch ------------------------------------------------------------------------
+
+const BENCH_S = 20;
+
+function renderBenchChoice() {
+  const refs = st.players.filter((p) => p.music_assistant && !p.zone_id && !p.same_sonos);
+  const zones = st.players.filter((p) => p.zone_id);
+  const options = (list, first) => list.map((p) =>
+    `<option value="${esc(p.id)}" ${p === first ? "selected" : ""}>${esc(p.name)}</option>`).join("");
+  $("#bench-ref").innerHTML = options(refs, refs.find((p) => /shield/i.test(p.name)) || refs[0]);
+  $("#bench-zone").innerHTML = options(zones, zones.find((p) => /woonkamer|living/i.test(p.name)) || zones[0]);
+  if (!refs.length) $("#bench-progress").textContent = "Geen speler gevonden om mee te vergelijken. Staat Home Assistant ingesteld?";
+}
+
+function renderBench() {
+  const native = st.status?.native;
+  const running = st.status?.run && st.status.mode === "bench";
+  $("#bench-go").disabled = st.busy;
+  $("#bench-stop").hidden = !running;
+  $("#bench-stop").disabled = st.busy;
+  $("#bench-ref").disabled = $("#bench-zone").disabled = st.busy;
+  $("#bench-scope").textContent = !native ? ""
+    : native.enabled ? "Alle Sonos spelen samen als één Sonos-groep: deze ene meting geldt voor alle kamers."
+      : "De Sonos-groep staat uit: deze meting geldt alleen voor de gekozen Sonos.";
+  const r = st.bench?.result;
+  $("#bench-go").textContent = r ? "Opnieuw meten" : "Meten";
+  if (!r) {
+    $("#bench-result").innerHTML = "";
+    return;
+  }
+  const close = Math.abs(r.offset_ms) <= 3;
+  $("#bench-result").innerHTML = !r.ok ? `<p class="error">${esc(r.message)}</p>`
+    : `<p class="big">${close ? "Gelijk" : ms(r.offset_ms)}</p><p>${esc(r.message)}
+        ${close ? "Dat hoor je niet." : `Voorstel: vertraging van ${ms(r.total_ms)} naar ${ms(r.total_ms - r.offset_ms)}.`}</p>
+      ${close ? "" : `<button class="primary" id="bench-apply" ${st.busy ? "disabled" : ""}>Toepassen en controleren</button>`}`;
+}
+
+// Both players have to beep, and the Sonos timing has to be known precisely.
+async function waitForBeeps(zoneId, reference) {
+  for (let t = 0; t < 90; t += 1) {
+    st.status = await api("GET", "/api/calibration");
+    if (!st.status.run) throw new Error("de meting is gestopt");
+    const z = st.status.zones.find((x) => x.id === zoneId);
+    if (z && z.stream_active && z.timing_ready && z.beeps && (z.timing_locked || t > 60)) return;
+    if (t > 40 && z && !z.stream_active) throw new Error("de Sonos krijgt geen geluid van Music Assistant");
+    if (t > 40 && st.status.run.sound?.[reference] === false) throw new Error("de referentie speelt niet. Staat hij aan?");
+    $("#bench-progress").textContent = !z?.stream_active ? `Wachten op geluid van Music Assistant… ${t}s`
+      : `Sonos-timing bepalen… ${t}s`;
+    await sleep(1000);
+  }
+  throw new Error("de timing van de Sonos werd niet stabiel. Probeer het nog eens.");
+}
+
+async function benchMeasure() {
+  const reference = $("#bench-ref").value;
+  const sonos = $("#bench-zone").value;
+  st.bench = {};
+  st.busy = true;
+  renderRun();
+  try {
+    if (!reference || !sonos) throw new Error("kies een referentie en een Sonos");
+    await micOn();
+    const run = st.status?.mode === "bench" ? st.status.run : null;
+    if (!run || run.reference !== reference || !run.players[sonos]) {
+      $("#bench-progress").textContent = "Piepjes starten…";
+      const out = await api("POST", "/api/calibration/start", { players: [reference, sonos], reference, mode: "bench" });
+      st.status = out.status;
+      if (out.note) st.bench.error = out.note;
+      renderRun();
+    }
+    await waitForBeeps(st.status.run.players[sonos].zone_id, reference);
+    await sleep(3000); // the first beeps still have to come through the Sonos buffer
+    const start = st.lastFrame;
+    const count = Math.round(BENCH_S * st.fs);
+    await recordUntil(start + count, null, (left) => {
+      $("#bench-progress").textContent = `Luisteren, blijf stil zitten… ${left}`;
+    });
+    $("#bench-progress").textContent = "Vergelijken…";
+    st.bench = { result: await api("POST", `/api/calibration/bench?rate=${st.fs}`, null, extract(start, count).samples.buffer) };
+  } catch (e) {
+    st.bench = { error: "Meten mislukt: " + e.message };
+  } finally {
+    $("#bench-progress").textContent = "";
+    st.busy = false;
+    renderRun();
+  }
+}
+
+$("#bench-go").onclick = benchMeasure;
+$("#bench-result").onclick = async (ev) => {
+  if (ev.target.id !== "bench-apply" || st.busy) return;
+  ev.target.disabled = true;
+  try {
+    const out = await api("POST", "/api/calibration/bench/apply");
+    toast(`Vertraging staat nu op ${ms(out.new_ms)}. Even controleren…`);
+    await benchMeasure();
+  } catch (e) {
+    st.bench = { error: "Toepassen mislukt: " + e.message };
+    renderRun();
+  }
+};
 
 async function begin() {
   $("#start-error").textContent = "";
@@ -482,13 +629,14 @@ $("#apply").onclick = async () => {
     toast("Toepassen mislukt: " + e.message);
   }
 };
-$("#stop").onclick = async () => {
-  const btn = $("#stop");
+$("#stop").onclick = $("#bench-stop").onclick = async (ev) => {
+  const btn = ev.currentTarget;
   const label = btn.textContent;
   btn.disabled = true;
   btn.textContent = "Groepen terugzetten…";
   try {
     st.status = await api("POST", "/api/calibration/stop");
+    st.bench = null;
     renderRun();
     toast("Kalibratie gestopt; geluid en groepen zijn teruggezet.");
   } catch (e) {

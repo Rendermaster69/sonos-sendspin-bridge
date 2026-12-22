@@ -105,6 +105,12 @@ class BridgeConfig:
     sonos_offset_ms: float = 0.0
     """Delay correction shared by every Sonos zone (ms), on top of each zone's own
     extra delay. Set by the calibration; positive plays the Sonos later."""
+    native_groups: bool = True
+    """Zones that play in the same Music Assistant group become one Sonos group, so Sonos
+    keeps them in sync itself."""
+    native_delay_ms: float | None = None
+    """The one delay of all Sonos together while ``native_groups`` is on (ms). None = not
+    measured yet: use sonos_offset_ms."""
     guard_groups: dict[str, list[str]] = field(default_factory=dict)
     """Music Assistant groups to keep complete: Home Assistant entity id -> its players."""
     settings_version: int = 2
@@ -117,6 +123,8 @@ class BridgeConfig:
         if self.connection_mode not in ("listen", "connect"):
             raise ValueError("connection_mode must be 'listen' or 'connect'")
         self.sonos_offset_ms = max(-5_000.0, min(5_000.0, float(self.sonos_offset_ms)))
+        if self.native_delay_ms is not None:
+            self.native_delay_ms = max(-5_000.0, min(5_000.0, float(self.native_delay_ms)))
         ids = [z.zone_id for z in self.zones]
         if len(ids) != len(set(ids)):
             raise ValueError("Zone names must be unique")

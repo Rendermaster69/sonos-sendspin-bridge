@@ -38,6 +38,7 @@ class LinkHandlers:
     on_stream_clear: Callable[[list[str] | None], None]
     on_command: Callable[[ServerCommandPayload], None]
     on_disconnect: Callable[[], None]
+    on_group: Callable[[str], None]
 
 
 def _load_identity(path: Path) -> Identity:
@@ -141,6 +142,7 @@ class SendspinLink:
         client.add_stream_clear_listener(self.handlers.on_stream_clear)
         client.add_server_command_listener(self.handlers.on_command)
         client.add_disconnect_listener(self.handlers.on_disconnect)
+        client.add_group_update_listener(lambda p: self.handlers.on_group(p.group_id) if p.group_id else None)
         client.add_output_delay_listener(lambda ms: self.save_state(output_delay_ms=ms))
         self.client = client
 

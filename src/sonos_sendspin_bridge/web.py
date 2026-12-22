@@ -18,7 +18,7 @@ import numpy as np
 from aiohttp import web
 
 from .audio import TRACK_SECONDS, calibration_pcm, test_tone, to_wav_bytes, wav_header
-from .calibration import analyze_recording
+from .calibration import analyze_recording, compare_players
 from .config import BridgeConfig, zone_from_dict
 from .sonos import SonosSpeaker
 
@@ -40,7 +40,7 @@ STATIC = Path(__file__).parent / "static"
 NO_CACHE = {"Cache-Control": "no-cache"}
 PUBLIC_PREFIXES = ("/stream/", "/media/", "/healthz")
 GLOBAL_KEYS = [f.name for f in dataclasses.fields(BridgeConfig)
-               if f.name not in ("zones", "guard_groups", "settings_version")]
+               if f.name not in ("zones", "guard_groups", "settings_version", "native_groups", "native_delay_ms")]
 SECRET_KEYS = ("ha_token", "ui_password")
 NO_RESTART_KEYS = ("ma_url", "ha_url", "ha_token", "ui_password", "log_level", "sonos_offset_ms")
 
@@ -181,6 +181,7 @@ def build_app(bridge: Bridge) -> web.Application:
                 "https_port": bridge.cfg.https_port,
                 "connection_mode": bridge.cfg.connection_mode,
                 "ma_url": bridge.cfg.ma_url,
+                "native": bridge.native.status(),
                 "zones": zones,
             }
         )
@@ -326,7 +327,8 @@ def build_app(bridge: Bridge) -> web.Application:
             "id": zid, "name": z.cfg.name, "sonos_streaming": z.status()["sonos_streaming"],
             "stream_active": z.stream_active, "measured": z.status()["measured"],
             "total_delay_ms": round(z.total_delay_ms, 1), "muted": z.cal_muted,
-            "timing_ready": z.timing_ready,
+            "timing_ready": z.timing_ready, "timing_locked": z.timing_locked,
+            "beeps": z.beeping,
         } for zid, z in bridge.zones.items()]
         return out
 
@@ -348,7 +350,8 @@ def build_app(bridge: Bridge) -> web.Application:
         data = await body(request)
         try:
             out = await cal.start(list(data.get("players") or []), str(data.get("reference") or ""),
-                                  bool(data.get("autoplay", True)))
+                                  bool(data.get("autoplay", True)),
+                                  "bench" if data.get("mode") == "bench" else "walk")
         except ValueError as err:
             raise bad_request(err) from err
         return web.json_response({**out, "status": calibration_status()})
@@ -385,18 +388,49 @@ def build_app(bridge: Bridge) -> web.Application:
         result = await asyncio.to_thread(analyze_recording, samples, rate, start_s)
         if cal.run is not run:
             raise bad_request(ValueError("De kalibratie is intussen gestopt."))
+        # The page compensates for audio its phone loses. The beeps tell whether it noticed all of it.
+        noticed = result.apply_noticed_losses(q.get("lost", ""), start_s)
         # The page listens on when a measurement is not good enough yet; only the last try counts.
         more = not result.ok and q.get("final", "1") == "0"
         if not result.ok and not more:
             result.message += await cal.explain_failure(player)
         logger.info("Calibration segment %s: ok=%s matched=%d found=%d expected=%d level=%.0f dB, %.0f s of recording "
-                    "%r%s, interruptions: %r, misfit ms: %s (%s)", player, result.ok, len(result.arrivals), result.found,
+                    "%r%s, interruptions: %r, lost %.0f ms (page noticed %.0f), misfit ms: %s (%s)", player, result.ok, len(result.arrivals), result.found,
                     result.expected, result.level_db, len(samples) / rate, recording[:12], " (listening on)" if more else "",
-                    q.get("interruptions", "-")[:40], result.misfit_ms, result.message)
+                    q.get("interruptions", "-")[:40], result.lost_ms, noticed, result.misfit_ms, result.message)
         if more:
             return web.json_response({"segment": result.as_dict(), "more": True, "status": calibration_status()})
         seg = run.add(player, recording, start_s, result)
         return web.json_response({"segment": seg.as_dict(), "more": False, "status": calibration_status()})
+
+    @routes.post("/api/calibration/bench")
+    async def calibration_bench(request: web.Request) -> web.Response:
+        run, zone = cal.run, bridge.zones.get(cal.bench_zone_id or "")
+        if run is None or zone is None:
+            raise bad_request(ValueError("Er loopt geen meting vanaf de bank."))
+        cal.touch()
+        total = zone.total_delay_ms
+        try:
+            rate = int(request.query["rate"])
+        except (KeyError, ValueError) as err:
+            raise bad_request(ValueError("Ongeldige samplerate.")) from err
+        raw = await request.read()
+        if not 8000 <= rate <= 192000 or len(raw) % 4 or len(raw) > 4 * rate * 35:
+            raise bad_request(ValueError("Opname heeft een vreemde lengte."))
+        result = await asyncio.to_thread(compare_players, np.frombuffer(raw, dtype="<f4"), rate)
+        if cal.run is not run:
+            raise bad_request(ValueError("De meting is intussen gestopt."))
+        cal.bench_measured(result, total)
+        logger.info("Bench measurement of %s: %s", zone.id, result.as_dict())
+        return web.json_response({**result.as_dict(), "total_ms": round(total, 1)})
+
+    @routes.post("/api/calibration/bench/apply")
+    async def calibration_bench_apply(_: web.Request) -> web.Response:
+        cal.touch()
+        try:
+            return web.json_response(cal.apply_bench())
+        except ValueError as err:
+            raise bad_request(err) from err
 
     @routes.delete("/api/calibration/segments/{sid:\\d+}")
     async def calibration_forget(request: web.Request) -> web.Response:
@@ -416,6 +450,25 @@ def build_app(bridge: Bridge) -> web.Application:
     async def calibration_stop(_: web.Request) -> web.Response:
         await cal.stop()
         return web.json_response(calibration_status())
+
+    # -- all Sonos as one group ----------------------------------------------------------------
+
+    @routes.post("/api/native")
+    async def native_set(request: web.Request) -> web.Response:
+        data = await body(request)
+        native = bridge.native
+        try:
+            if "delay_ms" in data:
+                native.set_delay(float(data["delay_ms"]))
+            elif "adjust_ms" in data:
+                native.set_delay(native.status()["delay_ms"] + float(data["adjust_ms"]))
+        except (TypeError, ValueError) as err:
+            raise bad_request(ValueError("Getal verwacht.")) from err
+        if "enabled" in data and bool(data["enabled"]) != bridge.cfg.native_groups:
+            bridge.cfg.native_groups = bool(data["enabled"])
+            native.request()
+        bridge.save()
+        return web.json_response(native.status())
 
     # -- group guard -----------------------------------------------------------------------
 

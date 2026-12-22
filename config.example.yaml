@@ -18,6 +18,7 @@ ui_password: ""                       # optional, user name: admin
 ha_url: ""                            # reserved for Home Assistant features
 ha_token: ""
 log_level: INFO
+native_groups: true                   # Sonos zones in one Music Assistant group become one Sonos group
 
 zones:
   - speaker: Woonkamer                # Sonos room name or IP that plays the stream
