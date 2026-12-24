@@ -55,6 +55,43 @@ def test_offset_survives_lost_audio(offset: float) -> None:
     assert res.ok and res.offset_ms == pytest.approx(offset, abs=0.3), res
 
 
+def living_room(offset_ms: float, rt60: float, direct_db: float, seed: int) -> np.ndarray:
+    """Both players in a room with real reverberation: hundreds of echoes, each player its own."""
+    rng = np.random.default_rng(seed)
+    n, at = 20 * RATE, 70.0
+    out = rng.normal(0, 0.002, n)
+    for onsets, tpl, off in ((calibration_onsets_s(), chirp_a(RATE), 0.0),
+                             (bench_onsets_s(), chirp_b(RATE), offset_ms / 1000)):
+        dry = np.zeros(n)
+        for o in onsets[(onsets > at - 1) & (onsets < at + 21)]:
+            i = round((o + off - at) * RATE)
+            if 0 <= i < n - len(tpl):
+                dry[i : i + len(tpl)] += 0.2 * tpl
+        t = np.arange(round(0.9 * RATE)) / RATE
+        room = rng.normal(0, 1, len(t)) * 10 ** (-3 * t / rt60) * (rng.random(len(t)) < 0.05)
+        room[: round(0.003 * RATE)] = 0
+        room /= np.sqrt((room**2).sum())
+        room[0] = 10 ** (direct_db / 20)
+        size = 1 << 20
+        out += np.fft.irfft(np.fft.rfft(dry, size) * np.fft.rfft(room, size), size)[:n]
+    return out
+
+
+@pytest.mark.parametrize(("rt60", "direct_db"), [(0.3, 3), (0.5, -3), (0.8, -9)])
+def test_a_living_room_with_reverb(rt60: float, direct_db: float) -> None:
+    """22 December: every beep was counted twice and four good measurements were refused."""
+    for seed, offset in ((0, -31.7), (1, 412.0)):
+        res = compare_players(drop(living_room(offset, rt60, direct_db, seed), 3.3, 8.1, 13.9), RATE)
+        assert res.ok and res.offset_ms == pytest.approx(offset, abs=0.5), res
+
+
+def test_one_player_much_softer() -> None:
+    """The loud one's beeps leak into where we look for the soft one."""
+    for kw in ({"sonos": 0.03}, {"ref": 0.03}):
+        res = compare_players(couch(100.0, **kw), RATE)
+        assert res.ok and res.offset_ms == pytest.approx(100.0, abs=0.3), res
+
+
 def test_says_which_player_is_missing() -> None:
     assert "de Sonos te zacht" in compare_players(couch(0, sonos=0.0), RATE).message
     assert "de referentie te zacht" in compare_players(couch(0, ref=0.0), RATE).message

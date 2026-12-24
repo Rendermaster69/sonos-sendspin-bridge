@@ -8,7 +8,9 @@ import logging
 import math
 import secrets
 import time
+from collections import deque
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -42,6 +44,32 @@ WAV_DATA_BYTES = 0x7FFFFF00  # what the WAV header announces (about 3 hours)
 STALL_S = 8.0  # playback position stuck this long while we stream = the Sonos hangs
 RESTART_BACKOFF_S = 10.0
 CONNECT_GRACE_S = 8.0  # how long a Sonos may take to fetch the stream after we told it to play
+WRITE_STUCK_S = 3.0  # the Sonos has not taken any audio for this long: it is not playing this connection
+LOSS_WINDOW_S = 60.0
+
+
+@dataclass(eq=False)
+class Connection:
+    """One HTTP request of the Sonos for our stream, with its own place in the music.
+
+    A Sonos may open several at once for one play command: one it plays, others it only
+    probes with and drops. We cannot know which is which, so every one gets a complete
+    stream of its own until the Sonos closes it.
+    """
+
+    token: str
+    model: PlaybackModel
+    cursor: ContentCursor
+    t_conn_us: int
+    position: int | None = None
+    """Content index of the block being sent."""
+    writing_since: float | None = None
+    closed: bool = False
+    """Ended by us."""
+
+    @property
+    def stuck(self) -> bool:
+        return self.writing_since is not None and time.monotonic() - self.writing_since > WRITE_STUCK_S
 
 
 class Zone:
@@ -82,8 +110,14 @@ class Zone:
         self.model: PlaybackModel | None = None
         self.speaker: SonosSpeaker | None = None
         self.stream_active = False
-        self.session_id = 0
+        self.connections: list[Connection] = []
         self.session_token = ""
+        """Part of the address of the latest play command; tells old connections from new."""
+        self._primary: Connection | None = None
+        self._last_closed: float | None = None
+        """When the Sonos dropped its last connection since the latest play command."""
+        self._losses: deque[float] = deque(maxlen=20)
+        self._reconnecting = False
         self.session_started: float | None = None
         self.owned = False
         self.last_activity = time.monotonic()
@@ -184,7 +218,7 @@ class Zone:
         self._tasks.append(asyncio.create_task(self._position_loop(), name=f"position-{self.id}"))
 
     async def stop(self) -> None:
-        self.session_id += 1  # ends any running stream writer
+        self._close_connections()
         for t in self._tasks:
             t.cancel()
         for t in self._tasks:
@@ -208,8 +242,7 @@ class Zone:
     def _on_stream_start(self, message: StreamStartMessage) -> None:
         if message.payload.player is None:
             return
-        self.buffer.clear()
-        self.cursor.reset()
+        self._forget_content()
         self._gap_open = False
         if self.pattern is not None:
             self.pattern.reset()
@@ -228,8 +261,7 @@ class Zone:
         if roles is not None and "player" not in roles:
             return
         self.stream_active = False
-        self.buffer.clear()
-        self.cursor.reset()
+        self._forget_content()
         self._gap_open = False
         self.last_activity = time.monotonic()
         logger.info("[%s] stream end", self.id)
@@ -239,15 +271,20 @@ class Zone:
         if roles is None or "player" in roles:
             if self.pattern is not None:
                 self.pattern.reset()
-            self.buffer.clear()
-            self.cursor.reset()
+            self._forget_content()
 
     def _on_disconnect(self) -> None:
         self.stream_active = False
         self.last_activity = time.monotonic()
+        self._forget_content()
+        self._topology_changed()
+
+    def _forget_content(self) -> None:
         self.buffer.clear()
         self.cursor.reset()
-        self._topology_changed()
+        for conn in self.connections:
+            conn.cursor.reset()
+            conn.position = None
 
     def _on_group(self, group_id: str) -> None:
         if group_id != self.group_id:
@@ -302,7 +339,10 @@ class Zone:
     @property
     def connecting(self) -> bool:
         """Just told to play: the Sonos needs a moment to fetch the stream."""
-        return time.monotonic() - self._last_start < CONNECT_GRACE_S
+        now = time.monotonic()
+        if self._last_closed is not None and now - self._last_closed > 1.0 and not self.connections:
+            return False  # it came and went
+        return now - self._last_start < CONNECT_GRACE_S
 
     async def follow(self, leader: Zone) -> bool:
         """Play along with ``leader`` as one Sonos group. True when something changed."""
@@ -322,9 +362,7 @@ class Zone:
                 self._rejoins += 1
                 if self._rejoins > 3:
                     raise RuntimeError("de Sonos blijft niet in de groep")
-            # Our own stream ends here; its writer leaves the clean-up to us.
-            self.session_id += 1
-            self.model = None
+            self._close_connections()  # our own stream ends here
             self._last_start = -1000.0
             await mine.join(lead)
             self.leader = leader
@@ -347,7 +385,10 @@ class Zone:
     async def ensure_sonos_playing(self, force: bool = False) -> bool:
         if self.leader is not None:
             return await self.leader.ensure_sonos_playing(force)
+        starts = self.stats["sonos_starts"]
         async with self._sonos_lock:
+            if self.stats["sonos_starts"] != starts:
+                return True  # someone else restarted it while we waited: do not cut that off
             speaker = await self.resolve_speaker()
             if speaker is None:
                 return False
@@ -364,6 +405,7 @@ class Zone:
                 url = f"{self.stream_base_url()}{self.stream_path}?s={self.session_token}"
                 mime = "audio/flac" if self.cfg.codec == "flac" else "audio/wav"
                 self._last_start = time.monotonic()
+                self._last_closed = None
                 await speaker.play_stream(url, title=self.cfg.name, mime=mime)
                 self._last_start = time.monotonic()
                 self.stats["sonos_starts"] += 1
@@ -387,9 +429,7 @@ class Zone:
         async with self._sonos_lock:
             if only_idle and self.stream_active:
                 return False
-            self.session_id += 1
-            # The writer that ends now belongs to an old session and leaves this to us.
-            self.model = None
+            self._close_connections()
             self._last_start = -1000.0
             if self.speaker is not None:
                 with contextlib.suppress(Exception):
@@ -432,7 +472,8 @@ class Zone:
     def snap(self) -> None:
         """Go to a changed delay at once instead of sliding there sample by sample."""
         source = self.leader or self
-        source.cursor.reset()
+        for conn in source.connections:
+            conn.cursor.reset()
         source._timing_changed = time.monotonic()
 
     def play_test_tone(self, seconds: float = 3.0, freq: float = 440.0) -> None:
@@ -452,61 +493,119 @@ class Zone:
         headers = {"Content-Type": mime, "Cache-Control": "no-cache, no-store", "Connection": "close"}
         if request.method == "HEAD":
             return web.Response(headers=headers)
-        self.session_id += 1
-        sid = self.session_id
+        token = request.query.get("s", "")
+        if self.session_token and token != self.session_token:
+            logger.info("[%s] Sonos asked for an earlier stream: refused", self.id)
+            return web.Response(status=410)
         t_conn = self.now_us()
-        self._t_conn_us = t_conn
         guess_ms = self.cfg.startup_latency_ms if self._startup_ms is None else self._startup_ms
-        model = PlaybackModel(self.rate, p0_us=t_conn + guess_ms * 1000.0)
         # Until the measurement locks, send as far ahead as the default guess would:
         # the Sonos needs that first burst to start playing.
         self._headroom_us = max(0.0, self.cfg.startup_latency_ms - guess_ms) * 1000.0
-        self._progress = None
-        self.model = model
-        self.lock.reset()
-        self.cursor.reset()
+        conn = Connection(token, PlaybackModel(self.rate, p0_us=t_conn + guess_ms * 1000.0), self._new_cursor(), t_conn)
+        self._close_connections(keep_token=token)
+        self.connections.append(conn)
+        self._choose_primary()
         self.session_started = time.monotonic()
         self.owned = True
         resp = web.StreamResponse(headers=headers)
-        await resp.prepare(request)
-        logger.info("[%s] Sonos connected from %s", self.id, request.remote)
         encoder: asyncio.subprocess.Process | None = None
         pump: asyncio.Task | None = None
+        why = "ended by us"
         try:
+            await resp.prepare(request)
+            logger.info("[%s] Sonos connected from %s (%d open, range %s)", self.id, request.remote,
+                        len(self.connections), request.headers.get("Range", "-"))
             if self.cfg.codec == "flac":
                 encoder, pump = await self._start_flac(resp)
             else:
                 await resp.write(wav_stream_header(self.rate))
-            await self._write_loop(sid, model, resp, encoder)
+            await self._write_loop(conn, resp, encoder)
         except (ConnectionResetError, ConnectionError, asyncio.CancelledError, RuntimeError) as err:
-            logger.info("[%s] Sonos stream closed (%s)", self.id, type(err).__name__)
+            why = type(err).__name__
         finally:
             if encoder is not None:
                 with contextlib.suppress(Exception):
                     encoder.kill()
             if pump is not None:
                 pump.cancel()
-            if sid == self.session_id:
-                self.model = None
+            if conn in self.connections:
+                self.connections.remove(conn)
+            self._choose_primary()
+            logger.info("[%s] Sonos stream closed after %.1f s (%s, %d still open)", self.id,
+                        (self.now_us() - t_conn) / 1e6, why, len(self.connections))
+            if not self.connections and not conn.closed:
                 self.owned = False
+                self._last_closed = time.monotonic()
                 asyncio.get_running_loop().create_task(self._after_sonos_disconnect())
         return resp
 
+    def _new_cursor(self) -> ContentCursor:
+        return ContentCursor(hard_threshold=self.cursor.hard_threshold,
+                             max_slip_per_block=self.cursor.max_slip_per_block)
+
+    def _close_connections(self, keep_token: str | None = None) -> None:
+        """End our streams, except those of the play command ``keep_token``."""
+        for conn in self.connections:
+            if keep_token is None or conn.token != keep_token:
+                conn.closed = True
+        self.connections = [c for c in self.connections if not c.closed]
+        self._choose_primary()
+
+    def _choose_primary(self) -> None:
+        """The connection whose timing we show and measure: the oldest one that takes audio."""
+        flowing = [c for c in self.connections if not c.stuck]
+        if self._primary in flowing:
+            return
+        new = next(iter(flowing or self.connections), None)
+        if new is self._primary and new is not None:
+            return
+        self._primary = new
+        self.model = new.model if new is not None else None
+        if new is not None:
+            jumps, slips = self.cursor.jumps, self.cursor.slips
+            self.cursor = new.cursor
+            self.cursor.jumps += jumps
+            self.cursor.slips += slips
+            self._t_conn_us = new.t_conn_us
+            self._timing_changed = time.monotonic()
+            self._progress = None
+            self.lock.reset()
+
+    @property
+    def recent_losses(self) -> int:
+        """How often the Sonos lost our stream in the last minute, while music was playing."""
+        now = time.monotonic()
+        return sum(1 for t in self._losses if now - t < LOSS_WINDOW_S)
+
     async def _after_sonos_disconnect(self) -> None:
-        """The Sonos dropped our stream by itself: reconnect, unless someone picked another source."""
-        await asyncio.sleep(1.0)
-        if self.session_writer_running or self.speaker is None or self.leader is not None:
+        """The Sonos dropped our stream by itself: reconnect, unless someone picked another source.
+
+        Without music there is no hurry: the next song starts it again.
+        """
+        if self._reconnecting or self.leader is not None or not self.stream_active:
             return
-        if not (self.stream_active or self.cfg.keep_alive) or time.monotonic() - self._last_restart < 10:
-            return
+        self._reconnecting = True
         try:
-            uri = await self.speaker.current_uri()
-        except Exception:  # noqa: BLE001
-            return
-        if self._is_our_uri(uri):
+            wait = min(8.0, 1.0 * 2 ** self.recent_losses)
+            for _ in range(5):
+                await asyncio.sleep(wait)
+                if (self.connections or self.speaker is None or self.leader is not None or not self.stream_active
+                        or self._sonos_lock.locked()):
+                    return
+                if not self._is_our_uri(await self.speaker.current_uri()):
+                    return
+                if await self.speaker.transport_state() != "TRANSITIONING":
+                    break
+                wait = 1.0  # still trying by itself
+            if self.connections:
+                return
             logger.info("[%s] Sonos dropped the stream, reconnecting", self.id)
-            self._last_restart = time.monotonic()
-            await self.ensure_sonos_playing(force=True)
+            await self._recover()
+        except Exception as err:  # noqa: BLE001 - the monitor loop keeps an eye on it too
+            logger.debug("[%s] reconnect failed: %s", self.id, err)
+        finally:
+            self._reconnecting = False
 
     async def _start_flac(self, resp: web.StreamResponse) -> tuple[asyncio.subprocess.Process, asyncio.Task]:
         proc = await asyncio.create_subprocess_exec(
@@ -524,38 +623,46 @@ class Zone:
         return proc, asyncio.create_task(_pump())
 
     async def _write_loop(
-        self, sid: int, model: PlaybackModel, resp: web.StreamResponse, encoder: asyncio.subprocess.Process | None
+        self, conn: Connection, resp: web.StreamResponse, encoder: asyncio.subprocess.Process | None
     ) -> None:
         block = self.rate * BLOCK_MS // 1000
+        model = conn.model
         n = 0
-        while sid == self.session_id:
+        while not conn.closed:
             prefill_us = self.cfg.prefill_ms * 1000.0
             write_at = model.audible_time_us(n) - prefill_us - (0.0 if model.measured else self._headroom_us)
             delay = (write_at - self.now_us()) / 1e6
             if delay > 0:
                 await asyncio.sleep(delay)
-            frames = await self._render_block(n, block, model)
+            frames = await self._render_block(n, block, conn)
             data = frames.astype("<i2").tobytes()
+            conn.writing_since = time.monotonic()
             if encoder is not None:
                 assert encoder.stdin is not None
                 encoder.stdin.write(data)
                 await encoder.stdin.drain()
             else:
                 await resp.write(data)
+            conn.writing_since = None
             n += block
             self.stats["blocks"] += 1
             self.stats["bytes"] += len(data)
 
-    async def _render_block(self, n: int, count: int, model: PlaybackModel) -> np.ndarray:
+    async def _render_block(self, n: int, count: int, conn: Connection) -> np.ndarray:
+        model, cursor = conn.model, conn.cursor
+        primary = conn is self._primary
         client = self.link.client
         audible = model.audible_time_us(n)
         if not (self.stream_active and client is not None and client.is_time_synchronized()):
-            self.cursor.reset()
-            return self._mix_tone(np.zeros((count, 2), dtype=np.int16))
+            cursor.reset()
+            conn.position = None
+            silence = np.zeros((count, 2), dtype=np.int16)
+            return self._mix_tone(silence) if primary else silence
         server_t = client.compute_server_time(int(audible - self.total_delay_ms * 1000.0))
-        before = (self.cursor.position, self.cursor.jumps)
-        start = self.cursor.plan(self.buffer.ts_to_index(server_t))
-        if before[0] is None or self.cursor.jumps != before[1]:
+        before = (cursor.position, cursor.jumps)
+        start = cursor.plan(self.buffer.ts_to_index(server_t))
+        conn.position = start
+        if primary and (before[0] is None or cursor.jumps != before[1]):
             self._timing_changed = time.monotonic()
         end = start + count
         # Data should already be here (we asked for lead time); if the stream has
@@ -577,13 +684,17 @@ class Zone:
         frames, covered = self.buffer.read(start, count)
         # A gap only counts once audio continues after it: the end of a stream
         # (nothing more coming until stream/end arrives) is not a dropout.
-        if missing:
+        if not primary:
+            pass
+        elif missing:
             self._gap_open = True
         elif self._gap_open and covered == count:
             self._gap_open = False
             self.stats["underruns"] += 1
-        self.cursor.advance(count)
-        self.buffer.discard_before(start - self.rate)
+        cursor.advance(count)
+        # Keep what the slowest connection still needs, but do not wait for one that is stuck.
+        needed = [c.position for c in self.connections if c.position is not None and not c.stuck]
+        self.buffer.discard_before(min([start, *needed]) - self.rate)
         if self.cal_muted:
             return np.zeros_like(frames)
         if self.pattern is not None:
@@ -629,9 +740,12 @@ class Zone:
                     latency = (est.p0_us - self._t_conn_us) / 1000.0
                     if 0.0 <= latency <= 3000.0:
                         self._startup_ms = latency
-                if est is not None and model is self.model and abs(est.p0_us - model.p0_us) < 15_000_000:
+                if est is not None and model is self.model:
                     # p0 and period come as a pair: apply both (period is nominal until drift is fitted).
-                    model.update(p0_us=est.p0_us, rate=self.rate * 1_000_000.0 / est.period_us)
+                    # They belong to the connection the Sonos really plays, so give them to all.
+                    for m in {id(m): m for m in (model, *(c.model for c in self.connections))}.values():
+                        if abs(est.p0_us - m.p0_us) < 15_000_000:
+                            m.update(p0_us=est.p0_us, rate=self.rate * 1_000_000.0 / est.period_us)
             except asyncio.CancelledError:
                 raise
             except Exception as err:  # noqa: BLE001
@@ -662,9 +776,13 @@ class Zone:
         return True
 
     async def _recover(self) -> None:
-        self._last_restart = time.monotonic()
+        now = time.monotonic()
+        self._last_restart = now
         self._progress = None
         self.stats["recoveries"] += 1
+        self._losses.append(now)
+        if self.native is not None:
+            self.native.trouble(self)
         await self.ensure_sonos_playing(force=True)
 
     async def _check_lost_stream(self) -> None:
@@ -672,7 +790,7 @@ class Zone:
         someone picked another source on the Sonos."""
         if (self.model is not None or self.leader is not None or self.speaker is None
                 or not self.stream_active or not self.cfg.takeover
-                or self._sonos_lock.locked()  # being started right now
+                or self._reconnecting or self._sonos_lock.locked()  # being started right now
                 or time.monotonic() - max(self._last_restart, self._last_start) < RESTART_BACKOFF_S
                 or time.monotonic() - self.last_activity < CONNECT_GRACE_S):
             return
@@ -694,6 +812,7 @@ class Zone:
                     continue
                 if self.link.lead_time_ms != self.lead_time_ms:
                     self.link.set_lead_time(self.lead_time_ms)
+                self._choose_primary()
                 await self._check_lost_stream()
                 idle_for = time.monotonic() - max(self.last_activity, self._last_start)
                 model = self.model
@@ -750,6 +869,7 @@ class Zone:
             },
             "stream_active": self.stream_active,
             "sonos_streaming": source.session_writer_running,
+            "recent_losses": source.recent_losses,
             "follows": self.leader.cfg.name if self.leader is not None else None,
             "measured": bool(model and model.measured),
             "drift_ppm": round(model.drift_ppm, 1) if model else None,

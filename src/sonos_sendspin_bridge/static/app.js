@@ -187,6 +187,7 @@ function render() {
 function renderNative(n) {
   $("#native-chips").innerHTML = [
     n.suspended ? chip("warn", "tijdelijk uit tijdens de rondloopmeting") : "",
+    n.apart ? chip("warn", "speelt nu per kamer: de Sonos-groep haperde") : "",
     ...n.groups.map((g) => chip("ok", `${[g.leader, ...g.followers].join(" + ")}`)),
     n.enabled && !n.measured ? chip("warn", "vertraging nog niet gemeten") : "",
   ].join("");

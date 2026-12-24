@@ -16,6 +16,7 @@ piece and cancels.
 
 from __future__ import annotations
 
+import itertools
 from dataclasses import dataclass, field
 from functools import lru_cache
 
@@ -324,6 +325,12 @@ class PairResult:
     expected: int = 0
     pairs: int = 0
     spread_ms: float | None = None
+    agree: float = 0.0
+    """Which part of all comparisons gives this same answer."""
+    level_db: float | None = None
+    """How much louder the Sonos comes through than the reference."""
+    doubt_ms: float = 0.0
+    """How far off it may be because an echo is stronger than the direct sound."""
 
     def as_dict(self) -> dict:
         return {k: round(v, 2) if isinstance(v, float) else v for k, v in self.__dict__.items()}
@@ -343,9 +350,123 @@ def _anchors(times: np.ndarray, onsets: np.ndarray) -> list[float]:
     return [c for _, c in sorted(out, reverse=True)[:16]]
 
 
-PAIR_WINDOW_S = 1.5
+PAIR_WINDOW_S = 1.3
 PAIR_TOLERANCE_S = 0.003
-MAX_OFFSET_S = 1.5
+ROOM_BEFORE_S, ROOM_AFTER_S = 0.35, 0.65  # the stretch around a beep in which its room echo is compared
+ROOM_SHIFT_S = 0.30
+COARSE = 8  # comparing echoes needs less detail than timing them
+
+
+@dataclass
+class _Heard:
+    """All beeps of one player: every one sounds with the same room echo."""
+
+    onsets: np.ndarray
+    shifts: np.ndarray
+    """Per beep: how much later than the first guess (s). Jumps where the phone lost audio."""
+    clear: int
+    """Beeps that really look like the others."""
+    first: dict[float, float]
+    """When the direct sound comes (s), for a strict and a lenient idea of "direct"."""
+    level: float
+    """How loud the beeps come through, on average."""
+
+
+def _listen_for(env: np.ndarray, rate: int, onsets: np.ndarray, start: float, tries: int = 3) -> _Heard | None:
+    """Lay the beeps of one player on top of each other.
+
+    A single beep in a living room is a cloud of peaks, and which one is the highest
+    differs each time. But the cloud itself is the same for every beep, so the clouds
+    fit together exactly, and added up the direct sound stands out.
+    """
+    every = onsets
+    fine = rate // COARSE
+    env = env[: len(env) // COARSE * COARSE]
+    coarse = env.reshape(-1, COARSE).max(axis=1)
+    before, after, most = round(ROOM_BEFORE_S * fine), round(ROOM_AFTER_S * fine), round(ROOM_SHIFT_S * fine)
+    at = np.round((onsets + start) * fine).astype(int)
+    inside = (at >= before) & (at + after < len(coarse))
+    onsets, at = onsets[inside], at[inside]
+    if len(at) < 5:
+        return None
+    win = np.stack([coarse[i - before : i + after] for i in at])
+    win = win - win.mean(axis=1, keepdims=True)
+    win = win / (np.linalg.norm(win, axis=1, keepdims=True) + 1e-12)
+    n = _next_pow2(2 * win.shape[1])
+    spec = np.fft.rfft(win, n)
+    freq = np.arange(spec.shape[1])
+    best: tuple[float, np.ndarray, np.ndarray] | None = None
+    for seed in range(0, len(win), max(1, len(win) // 5)):
+        like = spec[seed]
+        for _ in range(4):
+            corr = np.fft.irfft(spec * np.conj(like), n)
+            corr = np.concatenate([corr[:, -most:], corr[:, : most + 1]], axis=1)
+            shift = corr.argmax(axis=1) - most
+            like = (spec * np.exp(2j * np.pi * freq * shift[:, None] / n)).mean(axis=0)
+        fit = corr.max(axis=1) / (np.sqrt((np.fft.irfft(like, n) ** 2).sum()) + 1e-12)
+        if best is None or fit.sum() > best[0]:
+            best = (float(fit.sum()), shift, fit)
+    assert best is not None
+    _, shift, fit = best
+    # Look further than the window: the two players may be up to half a second apart.
+    lead, tail = round((ROOM_BEFORE_S + ROOM_SHIFT_S) * rate), round((ROOM_AFTER_S + ROOM_SHIFT_S) * rate)
+    total, used = np.zeros(lead + tail), 0
+    for i, k, f in zip(np.round((onsets + start) * rate).astype(int), shift, fit, strict=True):
+        lo = i + k * COARSE - lead
+        if f >= 0.5 and lo >= 0 and lo + len(total) <= len(env):
+            total += env[lo : lo + len(total)]
+            used += 1
+    if not total.any():
+        return None
+    peak = int(np.argmax(total))
+    off = (peak - lead) / rate
+    if abs(off) > 0.05 and tries > 1:
+        # Not where we were looking: again, now with the beep itself in the middle.
+        again = _listen_for(env, rate, every, start + off, tries - 1)
+        if again is not None:
+            again.first = {k: v + off for k, v in again.first.items()}
+        return again
+    first = {ratio: (first_arrival(total, peak, rate, 0.03, ratio) - lead) / rate for ratio in (0.3, 0.6)}
+    return _Heard(onsets, shift / fine, int((fit >= 0.5).sum()), first, float(total[peak] / used))
+
+
+def _without_leak(env: np.ndarray, other: np.ndarray, own: np.ndarray, others: np.ndarray) -> np.ndarray:
+    """Take out what the beeps of the other player (``others``) leave in this player's envelope.
+
+    The two chirps are not perfectly distinct: a loud one also shows up, smeared out and
+    12 dB softer, where we look for the other. That hides a player that is much softer.
+    """
+    pad = len(own)
+    alone = np.concatenate([np.zeros(pad), others, np.zeros(2 * pad)])
+    smear = matched_envelope(alone, own) ** 2
+    clean = matched_envelope(alone, others) ** 2
+    gain = smear / (clean.sum() + 1e-12)
+    n = _next_pow2(len(env) + len(gain))
+    leak = np.fft.irfft(np.fft.rfft(other**2, n) * np.fft.rfft(gain, n), n)
+    leak = leak[int(np.argmax(clean)) :][: len(env)]
+    return np.sqrt(np.maximum(env**2 - 3.0 * leak, 0.0))
+
+
+def _compare_from(env_ref: np.ndarray, env_son: np.ndarray, rate: int, start: float) -> PairResult:
+    ref, son = _listen_for(env_ref, rate, calibration_onsets_s(), start), _listen_for(env_son, rate, bench_onsets_s(), start)
+    res = PairResult(False, "", heard_ref=ref.clear if ref else 0, heard_sonos=son.clear if son else 0)
+    if ref is None or son is None:
+        return res
+    res.level_db = float(20 * np.log10((son.level + 1e-12) / (ref.level + 1e-12)))
+    i, j = np.nonzero(np.abs(ref.onsets[:, None] - son.onsets[None, :]) < PAIR_WINDOW_S)
+    diff = np.sort(son.shifts[j] - ref.shifts[i])
+    if not len(diff):
+        return res
+    count = np.searchsorted(diff, diff + PAIR_TOLERANCE_S, side="right") - np.arange(len(diff))
+    lo = int(np.argmax(count))
+    group = diff[lo : lo + int(count[lo])]
+    middle = float(np.median(group))
+    answers = [middle + son.first[a] - ref.first[b] for a in son.first for b in ref.first]
+    res.pairs, res.agree = len(group), len(group) / len(diff)
+    res.offset_ms = (middle + son.first[0.3] - ref.first[0.3]) * 1000
+    res.spread_ms = float(np.std(group) * 1000)
+    res.doubt_ms = max(abs(a * 1000 - res.offset_ms) for a in answers)
+    return res
 
 
 def compare_players(samples: np.ndarray, sample_rate: int) -> PairResult:
@@ -355,59 +476,44 @@ def compare_players(samples: np.ndarray, sample_rate: int) -> PairResult:
     bits of the recording shifts both players alike, so that hardly matters: just the
     few pairs with such a gap in between disagree, and the majority wins.
     """
-    ref_onsets, sonos_onsets = calibration_onsets_s(), bench_onsets_s()
-    ref, _, _ = detect_chirps(samples, sample_rate, min_distance_s=0.1, relative=0.04)
-    son, _, _ = detect_chirps(samples, sample_rate, down=True, min_distance_s=0.1, relative=0.04)
-    res = PairResult(False, "", expected=max(0, int(len(samples) / sample_rate) - 1))
-
-    def own_beeps(times: np.ndarray, onsets: np.ndarray, start: float) -> tuple[np.ndarray, np.ndarray]:
-        """(time, arrival - onset) of the beeps that agree with their neighbours; the rest
-        is echo, noise or the other player."""
-        i, j = np.nonzero(np.abs((times - start)[:, None] - onsets[None, :]) < MAX_OFFSET_S)
-        t, r = times[i], times[i] - onsets[j]
-        near = np.abs(t[:, None] - t[None, :]) < 5.0
-        keep = (near & (np.abs(r[:, None] - r[None, :]) < PAIR_TOLERANCE_S)).sum(axis=1) >= 3
-        return t[keep], r[keep]
-
+    expected = max(0, int(len(samples) / sample_rate) - 1)
+    nothing = PairResult(False, "Geen piepjes herkend. Speelt de kalibratie, en staan beide spelers hard genoeg?",
+                         expected=expected)
+    ref, _, _ = detect_chirps(samples, sample_rate)
+    son, _, _ = detect_chirps(samples, sample_rate, down=True)
+    if len(ref) + len(son) < 5:
+        return nothing
     # Both play the same track at nearly the same moment, so either one can tell where in
-    # the track we are. Only the right place gives many pairs that agree.
-    best = np.zeros(0)
-    others = 0
-    alone = (0, 0)
-    for start in dict.fromkeys([*_anchors(ref, ref_onsets), *_anchors(son, sonos_onsets)]):
-        ref_t, ref_r = own_beeps(ref, ref_onsets, start)
-        son_t, son_r = own_beeps(son, sonos_onsets, start)
-        heard = len(np.unique(ref_t)), len(np.unique(son_t))
-        if sum(heard) > sum(alone):
-            alone = heard
-        i, j = np.nonzero(np.abs(ref_t[:, None] - son_t[None, :]) < PAIR_WINDOW_S)
-        diff = np.sort(son_r[j] - ref_r[i])
-        if not len(diff):
-            continue
-        count = np.searchsorted(diff, diff + PAIR_TOLERANCE_S, side="right") - np.arange(len(diff))
-        lo = int(np.argmax(count))
-        group = diff[lo : lo + int(count[lo])]
-        if len(group) > len(best):
-            best = group
-            rest = count[np.abs(diff - np.median(group)) > 0.01]
-            others = int(rest.max()) if len(rest) else 0
-            res.heard_ref, res.heard_sonos = heard
-    if len(best) < 5:
-        res.heard_ref, res.heard_sonos = alone
-    if max(res.heard_ref, res.heard_sonos) < 5:
-        res.message = "Geen piepjes herkend. Speelt de kalibratie, en staan beide spelers hard genoeg?"
+    # the track we are. Only the right place makes the beeps agree.
+    x = np.asarray(samples, dtype=np.float64)
+    up, down = _template(sample_rate), _template(sample_rate, True)
+    env_ref, env_son = matched_envelope(x, up), matched_envelope(x, down)
+    envs = _without_leak(env_ref, env_son, up, down), _without_leak(env_son, env_ref, down, up)
+    starts = [c for pair in itertools.zip_longest(_anchors(ref, calibration_onsets_s())[:4],
+                                                  _anchors(son, bench_onsets_s())[:4]) for c in pair if c is not None]
+    res = nothing
+    for start in starts:
+        this = _compare_from(*envs, sample_rate, start)
+        if (this.agree, this.heard_ref + this.heard_sonos) > (res.agree, res.heard_ref + res.heard_sonos):
+            res = this
+        if res.agree > 0.6 and res.pairs >= 8:
+            break
+    res.expected = expected
+    if res is nothing:
         return res
-    if min(res.heard_ref, res.heard_sonos) < 4 or len(best) < 5:
-        who = "de referentie" if res.heard_ref < res.heard_sonos else "de Sonos"
-        res.message = f"Ik hoor {who} te zacht. Zet die harder, of de andere zachter."
-        return res
-    offset = float(np.median(best))
-    res.pairs, res.offset_ms = len(best), offset * 1000
-    res.spread_ms = float(np.std(best) * 1000)
-    if len(best) < 8 or others > 0.6 * len(best):
-        res.message = "De meting was niet eenduidig. Blijf stil staan en meet nog een keer."
+    if res.agree < 0.5 or res.pairs < 8 or res.offset_ms is None:
+        # A player that is not there still seems to be: the other one's beeps leak through, softly.
+        level = res.level_db if res.level_db is not None else float(res.heard_sonos - res.heard_ref)
+        if abs(level) > 9:
+            who = "de Sonos" if level < 0 else "de referentie"
+            res.message = f"Ik hoor {who} te zacht. Zet die harder, of de andere zachter."
+        else:
+            res.message = "De meting was niet eenduidig. Blijf stil zitten en meet nog een keer."
         return res
     res.ok = True
-    late = "later" if offset > 0 else "eerder"
-    res.message = f"De Sonos klinkt {abs(offset) * 1000:.1f} ms {late} dan de referentie."
+    late = "later" if res.offset_ms > 0 else "eerder"
+    res.message = f"De Sonos klinkt {abs(res.offset_ms):.1f} ms {late} dan de referentie."
+    if res.doubt_ms > 5:
+        res.message += (f" Door echo in de kamer kan dat tot {res.doubt_ms:.0f} ms schelen: houd je telefoon vrij, op "
+                        "oorhoogte, en meet nog een keer.")
     return res

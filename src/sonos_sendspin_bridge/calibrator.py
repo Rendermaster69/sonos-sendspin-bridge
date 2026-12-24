@@ -12,6 +12,7 @@ import logging
 import re
 import statistics
 import time
+from collections import deque
 from typing import TYPE_CHECKING, Any
 
 from .calibration import PairResult
@@ -57,6 +58,8 @@ class Calibrator:
         """walk = one player at a time, room by room; bench = the reference and one Sonos at once."""
         self.bench_result: PairResult | None = None
         self._bench_total = 0.0
+        self.recordings: deque[dict[str, Any]] = deque(maxlen=6)
+        """The latest bench recordings, to find out why one failed. Memory only."""
 
     @property
     def busy(self) -> bool:
@@ -380,6 +383,9 @@ class Calibrator:
     def bench_measured(self, result: PairResult, total_ms: float) -> None:
         """Remember a measurement and the delay that was in use while it was recorded."""
         self.bench_result, self._bench_total = result, total_ms
+
+    def keep_recording(self, raw: bytes, rate: int, result: PairResult) -> None:
+        self.recordings.append({"id": int(time.time()), "rate": rate, "raw": raw, "result": result.as_dict()})
 
     def apply_bench(self) -> dict[str, Any]:
         zone, result = self._bench_zone(), self.bench_result

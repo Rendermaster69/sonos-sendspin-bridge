@@ -418,11 +418,28 @@ def build_app(bridge: Bridge) -> web.Application:
         if not 8000 <= rate <= 192000 or len(raw) % 4 or len(raw) > 4 * rate * 35:
             raise bad_request(ValueError("Opname heeft een vreemde lengte."))
         result = await asyncio.to_thread(compare_players, np.frombuffer(raw, dtype="<f4"), rate)
+        cal.keep_recording(raw, rate, result)
         if cal.run is not run:
             raise bad_request(ValueError("De meting is intussen gestopt."))
         cal.bench_measured(result, total)
         logger.info("Bench measurement of %s: %s", zone.id, result.as_dict())
         return web.json_response({**result.as_dict(), "total_ms": round(total, 1)})
+
+    @routes.get("/api/calibration/recordings")
+    async def recordings(_: web.Request) -> web.Response:
+        return web.json_response([{k: v for k, v in r.items() if k != "raw"} for r in cal.recordings])
+
+    @routes.delete("/api/calibration/recordings")
+    async def recordings_forget(_: web.Request) -> web.Response:
+        cal.recordings.clear()
+        return web.json_response({"ok": True})
+
+    @routes.get("/api/calibration/recordings/{rid:\\d+}.f32")
+    async def recording(request: web.Request) -> web.Response:
+        rec = next((r for r in cal.recordings if r["id"] == int(request.match_info["rid"])), None)
+        if rec is None:
+            raise web.HTTPNotFound()
+        return web.Response(body=rec["raw"], content_type="application/octet-stream")
 
     @routes.post("/api/calibration/bench/apply")
     async def calibration_bench_apply(_: web.Request) -> web.Response:

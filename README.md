@@ -69,6 +69,8 @@ tegenover de andere spelers.
 - Komt er tijdens het spelen een kamer bij, dan kan het geluid in die kamer even wegvallen.
 - Kiest iemand in de Sonos-app iets anders in een kamer, dan laat de bridge die kamer met rust tot de volgende start.
 - Zones met `volume_mode: software` of met eigen `members` doen niet mee en spelen apart.
+- Verliest de groep binnen een minuut drie keer de stream, dan speelt elke kamer vanzelf apart, met zijn eigen vertraging.
+  Muziek die speelt gaat voor. Na tien minuten, en als de muziek gestopt is, probeert de bridge de groep opnieuw.
 - Met de schakelaar **Sonos onderling laten synchroniseren** in de web-UI ga je terug naar elke Sonos apart, met een eigen
   vertraging per zone.
 
@@ -84,6 +86,14 @@ tegenover de andere spelers.
 
 De bridge vergelijkt steeds piepjes die vlak na elkaar klinken. De vertraging en de klok van je telefoon tellen daardoor
 niet mee, en stukjes die de telefoon van de opname laat vallen ook niet. Hoort hij één speler te zacht, dan zegt hij welke.
+
+Galm is geen probleem: de bridge legt alle piepjes van een speler op elkaar, met hun echo, en zoekt daarin het directe
+geluid. Zijn de piepjes het onderling niet eens, dan weigert hij de meting.
+
+De laatste zes opnames (20 seconden geluid uit je kamer) blijven in het geheugen van de bridge, om uit te zoeken waarom een
+meting mislukt. Ze worden niet op schijf gezet en zijn weg na een herstart. Iedereen op je netwerk die de bridge kan openen,
+kan ze ophalen via `/api/calibration/recordings` en `/api/calibration/recordings/<id>.f32`. Wissen kan met
+`curl -X DELETE http://<unraid-ip>:8786/api/calibration/recordings`.
 
 ### Tweede manier: rondlopen (alle spelers, alle verdiepingen)
 
@@ -127,7 +137,8 @@ staan laat hij met rust (toevoegen zou ze aanzetten); die komen terug als ze aan
 
 ### Problemen opsporen
 
-`http://<unraid-ip>:8786/api/logs` toont de laatste 2000 logregels van de bridge.
+`http://<unraid-ip>:8786/api/logs` toont de laatste 2000 logregels van de bridge. Bij elke verbinding van een Sonos
+staat hoeveel er open zijn, en bij het sluiten hoe lang hij duurde en waarom hij stopte.
 
 
 ## Hoe het werkt
@@ -141,6 +152,9 @@ Music Assistant ──Sendspin (PCM + tijdstempels)──▶ bridge ──WAV/HT
 - De bridge synchroniseert zijn klok met Music Assistant via het Sendspin-protocol.
 - De Sonos speelt één eindeloze stream (`/stream/<zone>.wav`). Output-sample *n* is hoorbaar op tijdstip
   `p0 + n / rate`.
+- Een Sonos vraagt de stream soms meerdere keren tegelijk op en laat er dan een paar vallen. Elke aanvraag krijgt daarom
+  een eigen, volledige stream. Valt de laatste weg terwijl er muziek is, dan start de bridge hem na ongeveer een seconde
+  opnieuw.
 - `p0` en `rate` worden gemeten. De Sonos telt zijn positie in hele seconden. De bridge pollt in korte bursts rond
   elke verwachte tik, zodat elke tik in een venster van ongeveer twee netwerk-rondes valt. Een interval-solver zoekt
   de `p0` en de periode die in alle vensters passen. Dat maakt de meting robuust tegen netwerkjitter en uitschieters.

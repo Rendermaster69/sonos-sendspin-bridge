@@ -153,6 +153,13 @@ async def test_web_api(tmp_path: Path) -> None:
                 async with s.post(f"{base}/api/calibration/bench?rate={RATE}", data=sig) as r:
                     out = await r.json()
                     assert out["ok"] and abs(out["offset_ms"] + 80) < 0.3, out
+                async with s.get(base + "/api/calibration/recordings") as r:
+                    kept = await r.json()
+                    assert len(kept) == 1 and kept[0]["result"]["ok"]
+                async with s.get(f"{base}/api/calibration/recordings/{kept[0]['id']}.f32") as r:
+                    assert await r.read() == sig
+                async with s.delete(base + "/api/calibration/recordings") as r:
+                    assert r.status == 200 and not bridge.calibrator.recordings
                 async with s.post(base + "/api/calibration/bench/apply") as r:
                     assert r.status == 200
                 assert abs(zone.total_delay_ms - before - 80) < 0.3 and bridge.cfg.native_delay_ms is not None

@@ -27,6 +27,8 @@ SETTLE_S = 0.15  # the zones of a group start and stop within a few ms of each o
 LEFT_AFTER_S = 1.0  # stopped this long while its leader plays on: really taken out of the group
 CHECK_S = 10.0
 JOIN_RETRY_S = 60.0
+MAX_LOSSES = 3  # a group that loses the stream this often in a minute plays apart
+APART_S = 600.0
 
 
 class NativeGroups:
@@ -34,6 +36,9 @@ class NativeGroups:
         self.bridge = bridge
         self.suspended = False
         """The walk-around calibration measures every Sonos on its own."""
+        self.apart: dict[str, float] = {}
+        """Music Assistant groups that kept losing the stream as one Sonos group: until when
+        their rooms play on their own."""
         self._wake = asyncio.Event()
         self._lock = asyncio.Lock()
         self._task: asyncio.Task | None = None
@@ -70,6 +75,15 @@ class NativeGroups:
         """Something changed (music started or stopped, another group): look again soon."""
         self._wake.set()
 
+    def trouble(self, zone: Zone) -> None:
+        """``zone`` lost its stream. Sync is nice, but music that plays comes first."""
+        followers = [z for z in self.bridge.zones.values() if z.leader is zone]
+        if followers and zone.group_id and zone.recent_losses >= MAX_LOSSES:
+            self.apart[zone.group_id] = time.monotonic() + APART_S
+            logger.warning("[%s] lost the stream %d times in a minute as a Sonos group: every room plays on its own "
+                           "for now", zone.id, zone.recent_losses)
+            self.request()
+
     async def set_suspended(self, suspended: bool) -> None:
         if self.suspended != suspended:
             self.suspended = suspended
@@ -97,12 +111,16 @@ class NativeGroups:
         """Leader zone id -> the zones that should follow it, for everything playing now."""
         zones = {zid: z for zid, z in self.bridge.zones.items()
                  if z.stream_active and z.cfg.takeover and not z.detached}
+        for group, until in list(self.apart.items()):
+            # Grouping again costs a short silence, so not in the middle of the music.
+            if time.monotonic() > until and not any(z.group_id == group for z in zones.values()):
+                del self.apart[group]
         together: dict[Any, list[str]] = {}
         for zid, z in zones.items():
             # Software volume is baked into the stream, and zones with fixed extra rooms
             # already are a Sonos group: those play on their own.
             can = (self.enabled and z.group_id and z.cfg.volume_mode != "software" and not z.cfg.members
-                   and time.monotonic() >= z.join_blocked_until)
+                   and z.group_id not in self.apart and time.monotonic() >= z.join_blocked_until)
             key = (z.group_id, z.rate, z.cfg.codec) if can else zid
             together.setdefault(key, []).append(zid)
         out = {}
@@ -194,5 +212,6 @@ class NativeGroups:
                 groups.setdefault(z.leader.cfg.name, []).append(z.cfg.name)
         return {"enabled": cfg.native_groups, "suspended": self.suspended,
                 "delay_ms": cfg.sonos_offset_ms if cfg.native_delay_ms is None else cfg.native_delay_ms,
+                "apart": bool(self.apart),
                 "measured": cfg.native_delay_ms is not None,
                 "groups": [{"leader": k, "followers": v} for k, v in groups.items()]}
